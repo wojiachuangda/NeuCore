@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { defineKinds, Registry } from './src/type/index.mjs'
+import { createMessageType } from './src/message/messages.mjs'
 import { Socket } from './src/socket/index.mjs'
 import { Archive, MemoryStore } from './src/storage/index.mjs'
 import { Journal, Outlet } from './src/peripheral/index.mjs'
@@ -20,17 +22,23 @@ export async function start({
   directory = new URL('./', import.meta.url), source, repository = new MemoryStore(), archive,
 } = {}) {
   source ??= await readSource(directory)
+  source = structuredClone(source)
+  const classify = createMessageType(source.kind.eventVerbs)
   const registry = new Registry()
   const types = defineKinds(source.kind.kinds, registry, source.kind.values)
   const socket = new Socket()
-  const journal = new Journal({ archive })
-  const outlet = new Outlet()
+  const journal = new Journal({ archive, classify })
+  const outlet = new Outlet(classify)
   let gateway
   let activate
   const ready = new Promise(resolve => { activate = resolve })
   await socket.mount(source, {
     types,
-    load: file => import(new URL(file, directory)),
+    load(file, { attempt }) {
+      const url = new URL(file, directory)
+      if (attempt > 1) url.searchParams.set('neucore-attempt', randomUUID())
+      return import(url)
+    },
     dependencies(entry, _slot, { ownerOf, assertPublish }) {
       const params = structuredClone(entry.deps ?? {})
       if (entry.plug === 'base:crud') {
@@ -57,7 +65,7 @@ export async function start({
       }
     },
   })
-  const server = gateway && createServer((request, response) => {
+  const server = source.mounts.some(entry => entry.plug === 'kind:web') ? createServer((request, response) => {
     if (!gateway) {
       response.writeHead(503).end()
       return
@@ -67,7 +75,7 @@ export async function start({
       if (!response.headersSent) response.writeHead(500)
       response.end()
     })
-  })
+  }) : undefined
   activate()
   return { socket, registry, journal, server, get attendance() { return socket.attendance } }
 }
@@ -78,14 +86,13 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     const archive = serve ? new Archive(fileURLToPath(new URL('./.neucore/archive/', import.meta.url))) : undefined
     const runtime = await start({ archive })
     console.log(JSON.stringify(runtime.attendance, null, 2))
-    if (runtime.attendance.some(entry => entry.state === 'failed')) {
+    if (serve && runtime.server) {
+      runtime.server.listen(3000, '127.0.0.1', () => console.log('Listening on 127.0.0.1:3000'))
+    } else if (runtime.attendance.some(entry => entry.state === 'failed')) {
       process.exitCode = 1
       await Promise.allSettled(runtime.attendance
         .filter(entry => entry.state === 'running')
         .map(({ slot, module }) => runtime.socket.unmount(slot, module)))
-    }
-    else if (serve && runtime.server) {
-      runtime.server.listen(3000, '127.0.0.1', () => console.log('Listening on 127.0.0.1:3000'))
     }
   } catch (error) {
     console.error(error)

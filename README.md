@@ -16,11 +16,12 @@ NeuCore 是以真源限制消息权限的 Node.js ESM 类库骨架。项目只�
 - 改版由宿主显式调用 `Runtime.Crud.migrate({ repository, types, business, steps })`。迁移计划按顺序使用 `rename`、`add`、`remove`、`replace`，并用目标版本的类型检查结果。整个批次验证成功后提交。
 - 查询上下文禁止经同一总线发出请求、事件或登记处理者，内置查询仅使用仓库读取。装配使用受信任的本地 ESM 插头，权限边界作用于框架提供的能力。
 
-- 消息名至少三段，类型由最后一段判定。事件最后一段的动词使用常规 `-ed` 拼写或框架列出的不规则过去式。
-- HTTP 网关默认限制正文为 64 KiB，可通过网页插件的 `deps.maxBodyBytes` 调整。无效输入、权限拒绝、记录缺失、关联冲突、正文超限、无处理者和内部错误分别返回 400、403、404、409、413、503、500。
+- 消息名至少三段，类型由最后一段判定。事件末段允许常规过去式及内置的不规则过去式和过去分词。`need`、`feed` 等常见原形会被排除。项目可在 `kind.json` 的 `eventVerbs` 中追加小写词，例如 `"eventVerbs": ["orbital"]` 允许 `work.clock.orbital`，仅对该次装配的运行实例生效。
+- HTTP 网关默认限制正文为 64 KiB，可通过网页插件的 `deps.maxBodyBytes` 调整。无效输入、权限拒绝、记录缺失、冲突（含重名和关联删除冲突）、正文超限、无处理者和内部错误分别返回 400、403、404、409、413、503、500。
 
 ## 值类型、卸载与时钟
 
 - **值类型（零件）**在 `kind.json` 的 `values` 中按名称声明字段，实体字段以 `{ "type": "value", "kind": "estimate" }` 引用。零件随实体存储，没有独立编号或时间。校验会递归检查必填项、字段类型和未知字段。零件可嵌套其他零件，禁止循环定义和嵌套的实体引用。默认值设在包含零件的实体字段上，更新时提供整个零件。库调用使用 `defineKinds(kinds, registry, values)`。
 - **卸载插头**使用 `await runtime.socket.unmount(slot, module)`，例如 `unmount('work', 'clock')`。插座撤销订阅和受限总线权限，随后调用可选的清理函数。插头可从 `start(ctx)` 返回该函数。已进入处理函数的工作由插头自行结束。考勤牌通过 `runtime.attendance` 读取当前状态。
-- **时钟**使用 `base:clock` 插头。模块在 `publishes` 声明事件，装配清单的 `deps.schedules` 为每条计划指定 `name`、可选 `payload`，以及绝对时间 `at` 或相对延时 `afterMs`。全部装配完成后启动这些一次性计时器，卸载时取消未触发任务。
+- **重新插上**使用 `await runtime.socket.remount(slot, module)`。只接受 `stopped` 或 `failed`，对 `running`、`starting`、`stopping` 直接报错。它复用初次装配的模型和清单条目，重新加载插头入口文件、解析依赖并执行 `start(ctx)`。入口文件的静态依赖仍受 Node.js ESM 缓存管理。考勤牌保留拒绝记录，并在 `attempts` 累计装配次数。旧总线持续拒绝动作。网页插头脱离时 HTTP 返回 503，重新插上后恢复。初次装配失败也可恢复，已断开的事件流客户端需重新连接。
+- **时钟**使用 `base:clock` 插头。模块在 `publishes` 声明事件，每条 `deps.schedules` 计划指定 `name`、可选 `payload`，以及绝对时间 `at` 或相对延时 `afterMs`。可用正整数 `everyMs` 设置重复间隔，正整数 `times` 限制本次装配最多发几次。没有 `everyMs` 时最多发一次。重复发送按计划时间推进，错过的周期合并为一次，每次使用新信封。卸载取消计划，重插后相对延时和次数从头算。已过期的绝对单次计划跳过，已过期的绝对重复计划从下一个整周期开始。

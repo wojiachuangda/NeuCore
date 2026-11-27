@@ -5,11 +5,13 @@ export class Journal {
   #recent = []
   #archive
   #limit
+  #messageType
 
-  constructor({ archive, limit = 100 } = {}) {
+  constructor({ archive, limit = 100, classify = messageType } = {}) {
     if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError('Invalid journal limit')
     this.#archive = archive
     this.#limit = limit
+    this.#messageType = classify
   }
 
   get recent() { return structuredClone(this.#recent) }
@@ -17,7 +19,7 @@ export class Journal {
   record(message, { actualEvent = false } = {}) {
     this.#recent.push(structuredClone(message))
     if (this.#recent.length > this.#limit) this.#recent.shift()
-    if (actualEvent && messageType(message.name) === 'event') this.#archive?.append(message)
+    if (actualEvent && this.#messageType(message.name) === 'event') this.#archive?.append(message)
   }
 }
 
@@ -25,6 +27,9 @@ export { Clock } from './clock.mjs'
 
 export class Outlet {
   #clients = new Set()
+  #messageType
+
+  constructor(classify = messageType) { this.#messageType = classify }
 
   connect(response) {
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
@@ -39,7 +44,7 @@ export class Outlet {
   }
 
   push(event) {
-    if (messageType(event.name) !== 'event') throw new Error('Expected event')
+    if (this.#messageType(event.name) !== 'event') throw new Error('Expected event')
     const frame = 'data: ' + JSON.stringify(event) + '\n\n'
     for (const client of this.#clients) client.write(frame)
   }
@@ -106,7 +111,7 @@ export class Gateway {
       const payload = request.method === 'GET'
         ? Object.fromEntries(url.searchParams)
         : await readJson(request, this.#maxBodyBytes)
-      const operation = messageType(route.name)
+      const operation = (this.#core.messageType ?? messageType)(route.name)
       const message = this.#core.envelope(route.name, payload)
       const reply = await this.#bus[operation === 'event' ? 'publish' : operation](message)
       const body = JSON.stringify(operation === 'event' ? null : reply ?? null)
@@ -122,9 +127,10 @@ export const plug = 'kind:web'
 
 export function start({ bus, core, deps, slot }) {
   if (slot.kind !== plug) throw new Error('Gateway requires kind:web')
+  const classify = core.messageType ?? messageType
   const routes = deps.routes.map(route => {
     if (route.name !== undefined) {
-      messageType(route.name)
+      classify(route.name)
       return route
     }
     const names = core.crudMessages({ subsystem: route.subsystem, entity: route.entity })

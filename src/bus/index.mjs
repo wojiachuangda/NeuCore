@@ -7,14 +7,18 @@ export class Bus {
   #handlers = new Map()
   #readOnly = new AsyncLocalStorage()
 
+  #messageType
+
+  constructor(classify = messageType) { this.#messageType = classify }
+
   #assertType(message, expected) {
-    if (messageType(message?.name) !== expected) throw new Error('Expected ' + expected)
+    if (this.#messageType(message?.name) !== expected) throw new Error('Expected ' + expected)
   }
 
   subscribe(name, handler) {
     if (this.#readOnly.getStore()) throw new Error('Query cannot subscribe')
     if (typeof handler !== 'function') throw new TypeError('Expected handler')
-    const listeners = messageType(name) === 'event' ? this.#listeners : this.#handlers
+    const listeners = this.#messageType(name) === 'event' ? this.#listeners : this.#handlers
     const entries = listeners.get(name) ?? new Set()
     if (listeners === this.#handlers && entries.size) throw new Error('Duplicate handler: ' + name)
     const entry = message => handler(message)

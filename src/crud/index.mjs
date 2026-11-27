@@ -17,7 +17,7 @@ function validate(types, business, record, previous, records) {
   for (const field of unique) {
     if (present(record[field]) && [...records.values()].some(other =>
       other.id !== record.id && other.kind === record.kind && other[field] === record[field])) {
-      throw invalid('Duplicate value: ' + field)
+      throw new RuntimeError('CONFLICT', 'Duplicate value: ' + field)
     }
   }
   const state = lifecycle?.field ?? 'status'

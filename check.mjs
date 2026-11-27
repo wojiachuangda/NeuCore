@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { setTimeout as delay } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { Registry, defineKinds, newInstance } from './src/type/index.mjs'
 import { buildSystemModel } from './src/model/index.mjs'
 import { crudMessages, messageType } from './src/message/messages.mjs'
@@ -42,6 +43,12 @@ try {
   assert.equal(messageType('work.task.status.changed'), 'event')
   assert.equal(messageType('work.task.summary.query'), 'query')
   assert.throws(() => messageType('work.task.create'), /past-tense/)
+  for (const verb of ['need', 'feed', 'seed', 'speed', 'bleed', 'breed', 'exceed', 'proceed', 'succeed', 'embed']) {
+    assert.throws(() => messageType('work.task.' + verb), /past-tense/)
+  }
+  for (const verb of ['seen', 'done', 'written', 'gone', 'created', 'fired', 'rejected']) {
+    assert.equal(messageType('work.task.' + verb), 'event')
+  }
   assert.throws(() => messageType('work..changed'), /Invalid message name/)
   const early = structuredClone(source)
   early.kind.subsystems[0].layer = 2
@@ -68,14 +75,26 @@ try {
   const socket = new Socket()
   const deniedSource = structuredClone(source)
   deniedSource.mounts = [source.mounts[1]]
+  const webModule = deniedSource.kind.subsystems[0].modules.find(module => module.id === 'web')
+  webModule.publishes = ['work.web.fired']
+  webModule.subscribes = ['work.web.fired']
   const observed = []
   let stopped = 0
   let access
+  let starts = 0
+  let dependencyCalls = 0
+  let delivered = 0
   const attendance = await socket.mount(deniedSource, {
+    dependencies() { dependencyCalls++; return {} },
     load: async () => ({
       plug: 'kind:web',
       async start(ctx) {
         access = ctx
+        ctx.bus.subscribe('work.web.fired', () => { delivered++ })
+        if (starts++ > 0) {
+          await ctx.bus.publish(ctx.core.envelope('work.web.fired'))
+          return
+        }
         assert.deepEqual(Object.keys(ctx), ['bus', 'core', 'deps', 'slot'])
         assert.equal(ctx.slot.id, 'work')
         assert.equal(ctx.slot.module, 'web')
@@ -91,10 +110,25 @@ try {
   assert.equal(attendance[0].rejections.length, 2)
   assert.equal(observed.filter(event => event.name === 'runtime.socket.rejected').length, 2)
 
+  const oldAccess = access
+  await assert.rejects(socket.remount('work', 'web'), /while running/)
   const results = await Promise.all([socket.unmount('work', 'web'), socket.unmount('work', 'web')])
   assert.deepEqual(results.map(entry => entry.state), ['stopped', 'stopped'])
   assert.equal(stopped, 1)
   await assert.rejects(access.bus.query(access.core.envelope(names.query)), /Socket rejected/)
+
+  assert.equal((await socket.remount('work', 'web')).attempts, 2)
+  assert.equal(dependencyCalls, 2)
+  assert.notEqual(oldAccess.bus, access.bus)
+  await assert.rejects(oldAccess.bus.publish(oldAccess.core.envelope('work.web.fired')), /Socket rejected/)
+  assert.equal(socket.attendance[0].rejections.length, 4)
+  assert.equal(observed.filter(event => event.name === 'work.web.fired').length, 1)
+  for (let cycle = 0; cycle < 2; cycle++) {
+    await socket.unmount('work', 'web')
+    await socket.remount('work', 'web')
+  }
+  assert.equal(delivered, 3)
+  assert.equal(socket.attendance[0].attempts, 4)
 
   const clockSource = structuredClone(source)
   clockSource.mounts = [clockSource.mounts.find(entry => entry.plug === 'base:clock')]
@@ -112,6 +146,83 @@ try {
   const invalidClock = await start({ source: clockSource })
   assert.equal(invalidClock.attendance[0].state, 'failed')
   assert.deepEqual(invalidClock.journal.recent.map(message => message.name), ['runtime.socket.rejected'])
+
+  const repeating = structuredClone(clockSource)
+  repeating.kind.eventVerbs = ['orbital']
+  repeating.kind.subsystems[0].modules.find(module => module.id === 'clock').publishes = ['work.clock.orbital']
+  const plan = { name: 'work.clock.orbital', afterMs: 0, everyMs: 50, times: 3 }
+  repeating.mounts[0].deps.schedules = [plan]
+  const repeatingRuntime = await start({ source: repeating })
+  await delay(155)
+  assert.equal(repeatingRuntime.journal.recent.length, 3)
+  assert.equal(new Set(repeatingRuntime.journal.recent.map(event => event.id)).size, 3)
+  assert.equal(new Set(repeatingRuntime.journal.recent.map(event => event.time)).size, 3)
+  assert.throws(() => messageType(plan.name), /past-tense/)
+  await repeatingRuntime.socket.unmount('work', 'clock')
+  await delay(60)
+  assert.equal(repeatingRuntime.journal.recent.length, 3)
+  await repeatingRuntime.socket.remount('work', 'clock')
+  await delay(155)
+  assert.equal(repeatingRuntime.journal.recent.length, 6)
+
+  for (const bad of [{ everyMs: 0 }, { everyMs: '5' }, { times: -1 }]) {
+    repeating.mounts[0].deps.schedules = [{ ...plan, ...bad }]
+    const invalid = await start({ source: repeating })
+    assert.equal(invalid.attendance[0].state, 'failed')
+    assert.match(invalid.attendance[0].error, /Invalid (everyMs|times)/)
+  }
+
+  let cadence = 0
+  const periodic = new Clock().schedule({
+    at: Date.now(), everyMs: 50, skipPast: false, event: envelope('work.clock.fired'),
+    bus: { async publish() { cadence++; await delay(8) } },
+  })
+  await delay(1000)
+  periodic.cancel()
+  assert.ok(cadence >= 19 && cadence <= 21, 'Unexpected event count: ' + cadence)
+
+  const past = Date.now() - 2500
+  const seenAt = []
+  const anchored = new Clock().schedule({
+    at: past, everyMs: 1000, times: 1, event: envelope('work.clock.fired'),
+    bus: { async publish() { seenAt.push(Date.now()) } },
+  })
+  await delay(30)
+  assert.equal(seenAt.length, 0)
+  await anchored.completion
+  assert.equal(seenAt.length, 1)
+  assert.ok(seenAt[0] >= past + 3000)
+
+  const stalled = []
+  const skipped = new Clock().schedule({
+    at: Date.now(), everyMs: 50, times: 2, skipPast: false, event: envelope('work.clock.fired'),
+    bus: { async publish() {
+      stalled.push(Date.now())
+      if (stalled.length === 1) await delay(165)
+    } },
+  })
+  await skipped.completion
+  assert.ok(stalled[1] - stalled[0] >= 165, 'Missed ticks must not pile up')
+
+  const brokenWebFile = pathToFileURL(join(scratch, 'web.mjs'))
+  const webSource = structuredClone(source)
+  webSource.mounts = webSource.mounts.filter(entry => entry.plug !== 'base:clock')
+  webSource.mounts.find(entry => entry.plug === 'kind:web').file = brokenWebFile.href
+  await writeFile(brokenWebFile, "throw new Error('broken plug')\n")
+  const recovery = await start({ source: webSource })
+  assert.equal(recovery.attendance.find(entry => entry.plug === 'kind:web').state, 'failed')
+  recovery.server.listen(0, '127.0.0.1')
+  await once(recovery.server, 'listening')
+  const recoveryUrl = 'http://127.0.0.1:' + recovery.server.address().port + '/tasks'
+  try {
+    assert.equal((await fetch(recoveryUrl)).status, 503)
+    const gatewayModule = new URL('./src/peripheral/index.mjs', import.meta.url)
+    await writeFile(brokenWebFile, 'export { plug, start } from ' + JSON.stringify(gatewayModule.href))
+    assert.equal((await recovery.socket.remount('work', 'web')).state, 'running')
+    assert.equal((await fetch(recoveryUrl)).status, 200)
+  } finally {
+    await new Promise(resolve => recovery.server.close(resolve))
+  }
 
   for (const repository of [new MemoryStore(), new FileStore(join(scratch, 'files'))]) {
     const record = { ...newInstance(types.get('task'), { name: 'old' }) }
@@ -197,8 +308,12 @@ try {
     eventReader = undefined
     const child = await http('POST', { name: 'child', parent: parent.id, estimate })
     assert.deepEqual(child.estimate, estimate)
-    await http('PATCH', { id: child.id, changes: { estimate: { amount: 2, unit: 'weeks' } } }, 400)
-    await http('POST', { name: 'child' }, 400)
+    for (const estimate of [[], 'estimate', { amount: '2', unit: 'days' }, { amount: 2 },
+      { amount: 2, unit: 'weeks' }, { amount: 2, unit: 'days', id: 'unexpected' }]) {
+      await http('PATCH', { id: child.id, changes: { estimate } }, 400)
+    }
+    assert.equal((await http('POST', { name: 'child' }, 409)).code, 'CONFLICT')
+    assert.equal((await http('PATCH', { id: child.id, changes: { name: 'parent' } }, 409)).code, 'CONFLICT')
     await http('POST', { name: 'orphan', parent: 'missing' }, 400)
     await http('PATCH', { id: parent.id, changes: { parent: 'missing' } }, 400)
     await http('PATCH', { id: parent.id, changes: { parent: child.id } }, 400)
@@ -252,10 +367,25 @@ try {
     assert.equal(cascade.name, linkNames.deleted)
     assert.equal(cascade.payload.id, link.id)
     assert.equal(cascade.cause, mainDeletion.cause)
-    await runtime.socket.unmount('work', 'tasks')
-    assert.equal((await http('GET', undefined, 503)).code, 'UNAVAILABLE')
+    for (let cycle = 1; cycle <= 3; cycle++) {
+      await runtime.socket.unmount('work', 'tasks')
+      assert.equal((await http('POST', { name: 'unavailable' }, 503)).code, 'UNAVAILABLE')
+      assert.equal((await runtime.socket.remount('work', 'tasks')).attempts, cycle + 1)
+      const task = await http('POST', { name: 'remounted-' + cycle })
+      const emitted = runtime.journal.recent.filter(event => event.name === names.created && event.payload.id === task.id)
+      assert.equal(emitted.length, 1)
+    }
+    const restoredStream = await fetch(new URL('/events', url), { signal: AbortSignal.timeout(5000) })
+    eventReader = restoredStream.body.getReader()
+    const restoredTask = await http('POST', { name: 'stream after remount' })
+    const restoredFrame = new TextDecoder().decode((await eventReader.read()).value)
+    const restoredEvent = JSON.parse(restoredFrame.trim().slice(6))
+    assert.equal(restoredEvent.name, names.created)
+    assert.equal(restoredEvent.payload.id, restoredTask.id)
     await runtime.socket.unmount('work', 'web')
     assert.equal((await fetch(url)).status, 503)
+    assert.equal((await runtime.socket.remount('work', 'web')).state, 'running')
+    assert.equal((await fetch(url)).status, 200)
   } finally {
     await eventReader?.cancel().catch(() => {})
     await new Promise((resolve, reject) => runtime.server.close(error => error ? reject(error) : resolve()))
