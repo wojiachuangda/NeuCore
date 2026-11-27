@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { RuntimeError } from '../message/error.mjs'
 import { messageType } from '../message/messages.mjs'
 
 export class Bus {
@@ -31,7 +32,7 @@ export class Bus {
 
   async #dispatch(message) {
     const [handler] = this.#handlers.get(message.name) ?? []
-    if (!handler) throw new Error('No handler: ' + message.name)
+    if (!handler) throw new RuntimeError('UNAVAILABLE', 'No handler: ' + message.name)
     return handler(structuredClone(message))
   }
 

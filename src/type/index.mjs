@@ -53,12 +53,12 @@ export function defineKinds(definitions, registry = new Registry()) {
 
         static validate(values) {
           for (const name of Object.keys(values)) {
-            if (!Object.hasOwn(fields, name)) throw new Error('Unknown field: ' + id + '.' + name)
+            if (!Object.hasOwn(fields, name)) throw new TypeError('Unknown field: ' + id + '.' + name)
           }
           for (const [name, field] of Object.entries(fields)) {
             const value = values[name]
             if (value == null ? field.required : !checks[field.type](value, field)) {
-              throw new Error('Invalid value: ' + id + '.' + name)
+              throw new TypeError('Invalid value: ' + id + '.' + name)
             }
           }
         }

@@ -27,11 +27,12 @@ export async function start({
   const outlet = new Outlet()
   let gateway
   const attendance = await socket.mount(source, {
+    types,
     load: file => import(new URL(file, directory)),
-    dependencies(entry, slot) {
+    dependencies(entry, _slot, { ownerOf, assertPublish }) {
       const params = structuredClone(entry.deps ?? {})
       if (entry.plug === 'base:crud') {
-        return { ...params, repository, types: new Map(slot.entities.map(id => [id, types.get(id)])), business: structuredClone(source.business) }
+        return { ...params, repository, types: new Map(types), ownerOf, assertPublish, business: structuredClone(source.business) }
       }
       if (entry.plug === 'kind:web') return { ...params, attach: value => { gateway = value } }
       return params

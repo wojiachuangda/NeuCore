@@ -1,3 +1,4 @@
+import { RuntimeError } from '../message/error.mjs'
 import { messageType } from '../message/messages.mjs'
 
 export class Journal {
@@ -60,12 +61,51 @@ export class Outlet {
   }
 }
 
+const httpStatus = new Map([
+  ['INVALID', 400], ['FORBIDDEN', 403], ['NOT_FOUND', 404], ['CONFLICT', 409],
+  ['BODY_TOO_LARGE', 413], ['UNAVAILABLE', 503],
+])
+
+async function readJson(request, limit) {
+  const oversized = () => new RuntimeError('BODY_TOO_LARGE', 'Request body too large')
+  if (Number(request.headers['content-length']) > limit) throw oversized()
+  let bytes = 0
+  const chunks = []
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    bytes += chunk.length
+    if (bytes > limit) throw oversized()
+    chunks.push(chunk)
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks, bytes).toString('utf8'))
+  } catch {
+    throw new RuntimeError('INVALID', 'Invalid JSON body')
+  }
+}
+
+function respondError(request, response, error) {
+  const status = error instanceof RuntimeError ? httpStatus.get(error.code) ?? 500 : 500
+  const headers = { 'Content-Type': 'application/json' }
+  if (status === 413) {
+    headers.Connection = 'close'
+    request.resume()
+  }
+  response.writeHead(status, headers)
+  response.end(JSON.stringify({
+    code: status === 500 ? 'INTERNAL' : error.code,
+    error: status === 500 ? 'Internal server error' : error.message,
+  }))
+}
+
 export class Gateway {
   #routes
   #bus
   #core
+  #maxBodyBytes
 
-  constructor({ routes, bus, core }) {
+  constructor({ routes, bus, core, maxBodyBytes = 64 * 1024 }) {
+    if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 1) throw new RangeError('Invalid body limit')
+    this.#maxBodyBytes = maxBodyBytes
     this.#routes = structuredClone(routes)
     this.#bus = bus
     this.#core = core
@@ -78,28 +118,18 @@ export class Gateway {
       response.writeHead(404).end()
       return
     }
-    let payload
     try {
-      if (request.method === 'GET') {
-        payload = Object.fromEntries(url.searchParams)
-      } else {
-        const chunks = []
-        for await (const chunk of request) chunks.push(chunk)
-        payload = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-      }
-    } catch {
-      response.writeHead(400).end()
-      return
-    }
-    try {
+      const payload = request.method === 'GET'
+        ? Object.fromEntries(url.searchParams)
+        : await readJson(request, this.#maxBodyBytes)
       const operation = messageType(route.name)
       const message = this.#core.envelope(route.name, payload)
       const reply = await this.#bus[operation === 'event' ? 'publish' : operation](message)
+      const body = JSON.stringify(operation === 'event' ? null : reply ?? null)
       response.writeHead(operation === 'event' ? 202 : 200, { 'Content-Type': 'application/json' })
-      response.end(JSON.stringify(operation === 'event' ? null : reply ?? null))
+      response.end(body)
     } catch (error) {
-      response.writeHead(400, { 'Content-Type': 'application/json' })
-      response.end(JSON.stringify({ error: error.message }))
+      respondError(request, response, error)
     }
   }
 }
@@ -117,5 +147,5 @@ export function start({ bus, core, deps, slot }) {
     if (!Object.hasOwn(names, route.operation)) throw new Error('Unknown route operation: ' + route.operation)
     return { ...route, name: names[route.operation] }
   })
-  deps.attach(new Gateway({ routes, bus, core }))
+  deps.attach(new Gateway({ routes, bus, core, maxBodyBytes: deps.maxBodyBytes }))
 }

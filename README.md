@@ -10,8 +10,11 @@ NeuCore 是以真源限制消息权限的 Node.js ESM 类库骨架。项目只�
 ## 示例约定
 
 - `kind.json` 以 `kinds` 定义实体，按 `subsystems[].modules[]` 定义权限。模块的 `entities` 声明实体所有权。`crud: true` 为所拥有实体启用七个通用消息的处理或发布权限。`crudSends` 按实体和操作声明出站权限。普通消息仍直接声明在 `handles`、`publishes`、`subscribes`、`sends`，出站查询也使用 `sends`。
-- `mounts.json` 按数组顺序装配，每个条目指定 `slot`（子系统和模块以冒号分隔）、`plug`、`file` 和可选 `deps`。装配失败记入考勤牌，已登记的订阅会撤销，其余条目继续装配。
-- `business.json` 按实体配置 `unique`、`states`、`exclusive`、`parent`、`lifecycle` 和 `references`。关联策略为 `clear`、`cascade` 和 `restrict`，级联涉及的记录编号随主删除事件发送。
-- 默认仓库为内存。服务模式的事件归档在 `.neucore/archive/`，按 UTC 日期分文件。自定义启动可传入 `FileStore` 和 `Archive`。FileStore 在单进程内通过切换记录目录提交，旧目录和迁移备份保留在磁盘上。
+- `mounts.json` 按数组顺序装配，每个条目指定 `slot`（子系统 ID）、`module`（模块 ID）、`plug`、`file` 和可选 `deps`。子系统的 `layer` 必须至少为 3 才可装配。省略时按第 3 层处理，旧版 `子系统:模块` 写法仍可读取。考勤牌分列插槽和模块，信封发送者仍保留模块标识。装配失败记入考勤牌，已登记的订阅会撤销，其余条目继续装配。
+- `business.json` 按实体配置 `unique`、`states`、`exclusive`、`parent`、`lifecycle` 和 `references`。关联策略为 `clear`、`cascade` 和 `restrict`，未配置删除策略的引用默认阻止删除。所有 `ref` 均须指向现有记录，`parent` 链禁止成环。删除提交后，主记录和级联删除记录各发 `deleted`，被清空引用的记录各发 `updated`。跨模块关联须在执行删除的模块中声明对应事件的 `publishes` 权限，运行时会在提交前核对。
+- 默认仓库为内存。服务模式的事件归档在 `.neucore/archive/`，按 UTC 日期分文件。自定义启动可传入 `FileStore` 和 `Archive`。FileStore 在单进程内通过切换记录目录提交，同一目录只支持一个写入进程。未变记录复用文件内容，提交后清理旧记录目录，迁移备份继续保留。可调用 `FileStore.prune()` 清理历史目录或重试清理。
 - 改版由宿主显式调用 `Runtime.Crud.migrate({ repository, types, business, steps })`。迁移计划按顺序使用 `rename`、`add`、`remove`、`replace`，并用目标版本的类型检查结果。整个批次验证成功后提交。
 - 查询上下文禁止经同一总线发出请求、事件或登记处理者，内置查询仅使用仓库读取。装配使用受信任的本地 ESM 插头，权限边界作用于框架提供的能力。
+
+- 消息名至少三段，类型由最后一段判定。事件最后一段的动词使用常规 `-ed` 拼写或框架列出的不规则过去式。
+- HTTP 网关默认限制正文为 64 KiB，可通过网页插件的 `deps.maxBodyBytes` 调整。无效输入、权限拒绝、记录缺失、关联冲突、正文超限、无处理者和内部错误分别返回 400、403、404、409、413、503、500。
