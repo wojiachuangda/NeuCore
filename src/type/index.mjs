@@ -23,10 +23,71 @@ const checks = {
   list: Array.isArray,
   ref: value => typeof value === 'string' && value.length > 0,
   object: value => typeof value === 'object' && !Array.isArray(value),
-  value: () => true,
 }
 
-export function defineKinds(definitions, registry = new Registry()) {
+const reserved = new Set(['id', 'kind', 'createdAt', 'updatedAt', '__proto__', 'constructor', 'prototype'])
+const record = value => value !== null && typeof value === 'object' &&
+  [Object.prototype, null].includes(Object.getPrototypeOf(value))
+
+function fieldValidator(fields, label, resolveValue, embedded = false) {
+  if (!record(fields)) throw new TypeError('Expected fields: ' + label)
+  const validators = new Map()
+  for (const [name, field] of Object.entries(fields)) {
+    const path = label + '.' + name
+    if (reserved.has(name) || !record(field) || (embedded && field.type === 'ref')) {
+      throw new TypeError('Invalid field: ' + path)
+    }
+    let check
+    if (field.type === 'value') {
+      const validate = resolveValue(field.kind)
+      check = (value, path) => {
+        validate(value, path)
+        return true
+      }
+    } else {
+      if (!Object.hasOwn(checks, field.type) || (field.type === 'enum' && !Array.isArray(field.values))) {
+        throw new TypeError('Invalid field: ' + path)
+      }
+      check = value => checks[field.type](value, field)
+    }
+    const validateField = (value, path) => {
+      if (value == null ? field.required : !check(value, path)) throw new TypeError('Invalid value: ' + path)
+    }
+    if (Object.hasOwn(field, 'default')) {
+      if (embedded) throw new TypeError('Set defaults on the containing value field: ' + path)
+      validateField(field.default, path)
+    }
+    validators.set(name, validateField)
+  }
+  return (values, path = label) => {
+    if (!record(values)) throw new TypeError('Invalid value: ' + path)
+    for (const name of Object.keys(values)) {
+      if (!validators.has(name)) throw new TypeError('Unknown field: ' + path + '.' + name)
+    }
+    for (const [name, validate] of validators) validate(values[name], path + '.' + name)
+  }
+}
+
+function valueValidators(definitions) {
+  if (!record(definitions)) throw new TypeError('Expected named value definitions')
+  const pending = new Set()
+  const validators = new Map()
+  const resolve = name => {
+    if (typeof name !== 'string' || !Object.hasOwn(definitions, name)) throw new Error('Unknown value kind: ' + name)
+    if (pending.has(name)) throw new Error('Value kind cycle: ' + name)
+    if (validators.has(name)) return validators.get(name)
+    pending.add(name)
+    const validate = fieldValidator(definitions[name]?.fields, name, resolve, true)
+    pending.delete(name)
+    validators.set(name, validate)
+    return validate
+  }
+  for (const name of Object.keys(definitions)) resolve(name)
+  return resolve
+}
+
+export function defineKinds(definitions, registry = new Registry(), values = {}) {
+  const resolveValue = valueValidators(structuredClone(values))
   const pending = new Map(definitions.map(definition => [definition.id, definition]))
   if (pending.size !== definitions.length) throw new Error('Duplicate kind')
   const types = new Map()
@@ -41,27 +102,11 @@ export function defineKinds(definitions, registry = new Registry()) {
       if (parent && !types.has(parent)) continue
       const Base = types.get(parent) ?? class {}
       const fields = structuredClone({ ...Base.fields, ...definition.fields })
-      for (const [name, field] of Object.entries(fields)) {
-        if (['id', 'kind', 'createdAt', 'updatedAt', '__proto__', 'constructor', 'prototype'].includes(name) ||
-          !Object.hasOwn(checks, field?.type) || (field.type === 'enum' && !Array.isArray(field.values))) {
-          throw new Error('Invalid field: ' + id + '.' + name)
-        }
-      }
+      const validate = fieldValidator(fields, id, resolveValue)
       class Kind extends Base {
         static kind = id
         static get fields() { return structuredClone(fields) }
-
-        static validate(values) {
-          for (const name of Object.keys(values)) {
-            if (!Object.hasOwn(fields, name)) throw new TypeError('Unknown field: ' + id + '.' + name)
-          }
-          for (const [name, field] of Object.entries(fields)) {
-            const value = values[name]
-            if (value == null ? field.required : !checks[field.type](value, field)) {
-              throw new TypeError('Invalid value: ' + id + '.' + name)
-            }
-          }
-        }
+        static validate(values) { validate(values) }
       }
       registry.register(Kind)
       types.set(id, Kind)

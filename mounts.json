@@ -10,5 +10,9 @@
         { "method": "DELETE", "path": "/tasks", "subsystem": "work", "entity": "task", "operation": "delete" }
       ]
     }
+  },
+  {
+    "slot": "work", "module": "clock", "plug": "base:clock", "file": "./src/peripheral/clock.mjs",
+    "deps": { "schedules": [{ "name": "work.clock.started", "afterMs": 0 }] }
   }
 ]

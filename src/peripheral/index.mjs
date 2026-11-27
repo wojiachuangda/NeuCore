@@ -21,28 +21,7 @@ export class Journal {
   }
 }
 
-export class Clock {
-  schedule({ at, bus, event }) {
-    const time = new Date(at).getTime()
-    if (!Number.isFinite(time) || messageType(event.name) !== 'event') throw new Error('Invalid clock setting')
-    let timer
-    let resolve
-    let reject
-    const completion = new Promise((ok, fail) => { resolve = ok; reject = fail })
-    const tick = () => {
-      const delay = time - Date.now()
-      if (delay > 0) {
-        timer = setTimeout(tick, Math.min(delay, 2 ** 31 - 1))
-        return
-      }
-      Promise.resolve()
-        .then(() => bus.publish({ ...event, time: new Date().toISOString() }))
-        .then(resolve, reject)
-    }
-    timer = setTimeout(tick, 0)
-    return { completion, cancel() { clearTimeout(timer); resolve() } }
-  }
-}
+export { Clock } from './clock.mjs'
 
 export class Outlet {
   #clients = new Set()
@@ -52,6 +31,11 @@ export class Outlet {
     response.flushHeaders()
     this.#clients.add(response)
     response.once('close', () => this.#clients.delete(response))
+  }
+
+  close() {
+    for (const client of this.#clients) client.end()
+    this.#clients.clear()
   }
 
   push(event) {
@@ -147,5 +131,5 @@ export function start({ bus, core, deps, slot }) {
     if (!Object.hasOwn(names, route.operation)) throw new Error('Unknown route operation: ' + route.operation)
     return { ...route, name: names[route.operation] }
   })
-  deps.attach(new Gateway({ routes, bus, core, maxBodyBytes: deps.maxBodyBytes }))
+  return deps.attach(new Gateway({ routes, bus, core, maxBodyBytes: deps.maxBodyBytes }))
 }

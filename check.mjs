@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { setTimeout as delay } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Registry, defineKinds, newInstance } from './src/type/index.mjs'
@@ -18,9 +19,18 @@ const source = await readSource()
 const scratch = await mkdtemp(join(tmpdir(), 'neucore-'))
 try {
   const registry = new Registry()
-  const types = defineKinds([...source.kind.kinds, { id: 'child', extends: 'task' }], registry)
+  const types = defineKinds([...source.kind.kinds, { id: 'child', extends: 'task' }], registry, source.kind.values)
   const instance = newInstance(types.get('child'), { name: 'child' })
   assert.equal(instance.status, 'open')
+  const estimate = { amount: 2, unit: 'days' }
+  const withValue = newInstance(types.get('child'), { name: 'estimated', estimate })
+  assert.deepEqual(withValue.estimate, estimate)
+  assert.notEqual(withValue.estimate, estimate)
+  assert.throws(() => newInstance(types.get('task'), { name: 'bad', estimate: { amount: '2', unit: 'days' } }), /estimate.amount/)
+  assert.throws(() => newInstance(types.get('task'), { name: 'bad', estimate: { ...estimate, id: 'owned' } }), /estimate.id/)
+  assert.throws(() => newInstance(types.get('task'), { name: 'bad', estimate: { amount: 2 } }), /estimate.unit/)
+  assert.throws(() => defineKinds(source.kind.kinds), /Unknown value kind/)
+  assert.throws(() => defineKinds([], registry, { nested: { fields: { child: { type: 'value', kind: 'nested' } } } }), /Value kind cycle/)
   assert.ok(instance instanceof types.get('task'))
   assert.deepEqual(registry.children('task'), [types.get('child')])
   assert.throws(() => registry.register(instance))
@@ -59,16 +69,20 @@ try {
   const deniedSource = structuredClone(source)
   deniedSource.mounts = [source.mounts[1]]
   const observed = []
+  let stopped = 0
+  let access
   const attendance = await socket.mount(deniedSource, {
     load: async () => ({
       plug: 'kind:web',
       async start(ctx) {
+        access = ctx
         assert.deepEqual(Object.keys(ctx), ['bus', 'core', 'deps', 'slot'])
         assert.equal(ctx.slot.id, 'work')
         assert.equal(ctx.slot.module, 'web')
         assert.equal(ctx.slot.layer, 3)
         await assert.rejects(ctx.bus.publish(ctx.core.envelope(names.created)), /Socket rejected/)
         await assert.rejects(ctx.bus.request(ctx.core.envelope('work.other.delete.requested')), /Socket rejected/)
+        return async () => { stopped++ }
       },
     }),
     observe: event => observed.push(event),
@@ -76,6 +90,28 @@ try {
   assert.equal(attendance[0].state, 'running')
   assert.equal(attendance[0].rejections.length, 2)
   assert.equal(observed.filter(event => event.name === 'runtime.socket.rejected').length, 2)
+
+  const results = await Promise.all([socket.unmount('work', 'web'), socket.unmount('work', 'web')])
+  assert.deepEqual(results.map(entry => entry.state), ['stopped', 'stopped'])
+  assert.equal(stopped, 1)
+  await assert.rejects(access.bus.query(access.core.envelope(names.query)), /Socket rejected/)
+
+  const clockSource = structuredClone(source)
+  clockSource.mounts = [clockSource.mounts.find(entry => entry.plug === 'base:clock')]
+  clockSource.mounts[0].deps.schedules.push({ name: 'work.clock.started', afterMs: 100, payload: 'cancelled' })
+  const clockRuntime = await start({ source: clockSource })
+  for (let attempt = 0; attempt < 50 && !clockRuntime.journal.recent.length; attempt++) await delay(2)
+  const [tick] = clockRuntime.journal.recent
+  assert.equal(tick?.name, 'work.clock.started')
+  assert.equal(tick.sender, 'work:clock')
+  await clockRuntime.socket.unmount('work', 'clock')
+  await delay(110)
+  assert.equal(clockRuntime.journal.recent.length, 1)
+  assert.equal(clockRuntime.attendance[0].state, 'stopped')
+  clockSource.mounts[0].deps.schedules = [{ name: 'work.clock.denied', afterMs: 0 }]
+  const invalidClock = await start({ source: clockSource })
+  assert.equal(invalidClock.attendance[0].state, 'failed')
+  assert.deepEqual(invalidClock.journal.recent.map(message => message.name), ['runtime.socket.rejected'])
 
   for (const repository of [new MemoryStore(), new FileStore(join(scratch, 'files'))]) {
     const record = { ...newInstance(types.get('task'), { name: 'old' }) }
@@ -119,7 +155,7 @@ try {
   })
   const [work] = httpSource.kind.subsystems
   work.modules[0].publishes = [linkNames.deleted]
-  work.modules[1].crudSends.link = ['create', 'query']
+  work.modules.find(module => module.id === 'web').crudSends.link = ['create', 'query']
   httpSource.business.link = { references: { target: 'cascade' } }
   httpSource.mounts.push({ slot: 'related', module: 'links', plug: 'base:crud', file: './src/crud/index.mjs' })
   const web = httpSource.mounts[1]
@@ -159,7 +195,9 @@ try {
     assert.equal(JSON.parse(frame.trim().slice(6)).payload.id, parent.id)
     await eventReader.cancel()
     eventReader = undefined
-    const child = await http('POST', { name: 'child', parent: parent.id })
+    const child = await http('POST', { name: 'child', parent: parent.id, estimate })
+    assert.deepEqual(child.estimate, estimate)
+    await http('PATCH', { id: child.id, changes: { estimate: { amount: 2, unit: 'weeks' } } }, 400)
     await http('POST', { name: 'child' }, 400)
     await http('POST', { name: 'orphan', parent: 'missing' }, 400)
     await http('PATCH', { id: parent.id, changes: { parent: 'missing' } }, 400)
@@ -214,6 +252,10 @@ try {
     assert.equal(cascade.name, linkNames.deleted)
     assert.equal(cascade.payload.id, link.id)
     assert.equal(cascade.cause, mainDeletion.cause)
+    await runtime.socket.unmount('work', 'tasks')
+    assert.equal((await http('GET', undefined, 503)).code, 'UNAVAILABLE')
+    await runtime.socket.unmount('work', 'web')
+    assert.equal((await fetch(url)).status, 503)
   } finally {
     await eventReader?.cancel().catch(() => {})
     await new Promise((resolve, reject) => runtime.server.close(error => error ? reject(error) : resolve()))

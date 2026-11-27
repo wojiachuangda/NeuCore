@@ -26,7 +26,7 @@ export function buildSystemModel({ kind, mounts, business }, { messageType, crud
   }
   if (!types) {
     try {
-      types = defineKinds(kind?.kinds ?? [])
+      types = defineKinds(kind?.kinds ?? [], undefined, kind?.values)
     } catch (error) {
       reject(error.message)
     }

@@ -21,12 +21,14 @@ export async function start({
 } = {}) {
   source ??= await readSource(directory)
   const registry = new Registry()
-  const types = defineKinds(source.kind.kinds, registry)
+  const types = defineKinds(source.kind.kinds, registry, source.kind.values)
   const socket = new Socket()
   const journal = new Journal({ archive })
   const outlet = new Outlet()
   let gateway
-  const attendance = await socket.mount(source, {
+  let activate
+  const ready = new Promise(resolve => { activate = resolve })
+  await socket.mount(source, {
     types,
     load: file => import(new URL(file, directory)),
     dependencies(entry, _slot, { ownerOf, assertPublish }) {
@@ -34,7 +36,17 @@ export async function start({
       if (entry.plug === 'base:crud') {
         return { ...params, repository, types: new Map(types), ownerOf, assertPublish, business: structuredClone(source.business) }
       }
-      if (entry.plug === 'kind:web') return { ...params, attach: value => { gateway = value } }
+      if (entry.plug === 'base:clock') return { ...params, ready, assertPublish }
+      if (entry.plug === 'kind:web') {
+        return { ...params, attach(value) {
+          if (gateway) throw new Error('Gateway already attached')
+          gateway = value
+          return () => {
+            gateway = undefined
+            outlet.close()
+          }
+        } }
+      }
       return params
     },
     observe(message, actualEvent) {
@@ -46,13 +58,18 @@ export async function start({
     },
   })
   const server = gateway && createServer((request, response) => {
+    if (!gateway) {
+      response.writeHead(503).end()
+      return
+    }
     if (request.method === 'GET' && request.url === '/events') outlet.connect(response)
     else gateway.handle(request, response).catch(() => {
       if (!response.headersSent) response.writeHead(500)
       response.end()
     })
   })
-  return { socket, registry, journal, server, attendance }
+  activate()
+  return { socket, registry, journal, server, get attendance() { return socket.attendance } }
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
@@ -61,7 +78,12 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     const archive = serve ? new Archive(fileURLToPath(new URL('./.neucore/archive/', import.meta.url))) : undefined
     const runtime = await start({ archive })
     console.log(JSON.stringify(runtime.attendance, null, 2))
-    if (runtime.attendance.some(entry => entry.state === 'failed')) process.exitCode = 1
+    if (runtime.attendance.some(entry => entry.state === 'failed')) {
+      process.exitCode = 1
+      await Promise.allSettled(runtime.attendance
+        .filter(entry => entry.state === 'running')
+        .map(({ slot, module }) => runtime.socket.unmount(slot, module)))
+    }
     else if (serve && runtime.server) {
       runtime.server.listen(3000, '127.0.0.1', () => console.log('Listening on 127.0.0.1:3000'))
     }

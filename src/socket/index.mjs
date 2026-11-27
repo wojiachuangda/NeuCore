@@ -8,10 +8,35 @@ import { Bus } from '../bus/index.mjs'
 export class Socket {
   #bus = new Bus()
   #attendance = []
+  #mounts = new Map()
   #report = AsyncResource.bind(event => this.#bus.publish(event))
   #started = false
 
   get attendance() { return structuredClone(this.#attendance) }
+
+  async unmount(slot, module) {
+    const mount = this.#mounts.get(slot + ':' + module)
+    if (!mount) throw new Error('Unknown mount: ' + slot + ':' + module)
+    if (mount.record.state === 'stopping') return mount.stopping
+    if (mount.record.state === 'starting') throw new Error('Plug is still starting: ' + slot + ':' + module)
+    if (mount.record.state !== 'running') return structuredClone(mount.record)
+
+    mount.record.state = 'stopping'
+    for (const unsubscribe of mount.subscriptions.splice(0)) unsubscribe()
+    mount.stopping = Promise.resolve().then(async () => {
+      try {
+        await mount.cleanup?.()
+      } catch (error) {
+        mount.record.error = error?.message ?? String(error)
+        throw error
+      } finally {
+        mount.record.state = 'stopped'
+        mount.cleanup = undefined
+      }
+      return structuredClone(mount.record)
+    })
+    return mount.stopping
+  }
 
   async mount(source, { load, types, dependencies = entry => structuredClone(entry.deps ?? {}), observe } = {}) {
     if (this.#started) throw new Error('Socket already mounted')
@@ -29,10 +54,13 @@ export class Socket {
       const record = { ...target, plug: entry.plug, state: 'starting', rejections: [] }
       this.#attendance.push(record)
       const subscriptions = []
+      const mount = { record, subscriptions }
+      this.#mounts.set(sender, mount)
+      const active = () => record.state === 'starting' || record.state === 'running'
       const can = (action, name) => module.capabilities.some(item => item.action === action && item.name === name)
       const envelope = (name, payload, metadata = {}) => Envelope(name, payload, { ...metadata, sender })
       const authorize = (action, name) => {
-        if (record.state !== 'failed' && can(action, name)) return
+        if (active() && can(action, name)) return
         const detail = { action, name, time: new Date().toISOString() }
         record.rejections.push(detail)
         void this.#report(envelope(rejected, detail))
@@ -43,7 +71,10 @@ export class Socket {
         if (typeof message.id !== 'string' || !Number.isFinite(Date.parse(message.time)) ||
             !Object.hasOwn(message, 'cause')) throw new TypeError('Expected an envelope')
         const outgoing = { ...structuredClone(message), sender }
-        if (operation !== 'publish') await observe?.(outgoing, false)
+        if (operation !== 'publish' && observe) {
+          await observe(outgoing, false)
+          if (!active()) authorize(action, outgoing.name)
+        }
         return this.#bus[operation](outgoing)
       }
       const bus = Object.freeze({
@@ -52,7 +83,11 @@ export class Socket {
         query: message => send('query', 'sends', message),
         subscribe: (name, handler) => {
           authorize(messageType(name) === 'event' ? 'subscribes' : 'handles', name)
-          subscriptions.push(this.#bus.subscribe(name, handler))
+          if (typeof handler !== 'function') throw new TypeError('Expected handler')
+          subscriptions.push(this.#bus.subscribe(name, message => {
+            if (!active()) throw new RuntimeError('UNAVAILABLE', 'Plug is stopped: ' + sender)
+            return handler(message)
+          }))
         },
       })
       try {
@@ -67,12 +102,13 @@ export class Socket {
           ownerOf: entity => modules.get(owners.get(entity))?.subsystem,
           assertPublish: name => authorize('publishes', name),
         })
-        await plugin.start(Object.freeze({ bus, core: Object.freeze({ envelope, crudMessages }), deps, slot }))
+        const cleanup = await plugin.start(Object.freeze({ bus, core: Object.freeze({ envelope, crudMessages }), deps, slot }))
+        if (typeof cleanup === 'function') mount.cleanup = cleanup
         record.state = 'running'
       } catch (error) {
         record.state = 'failed'
-        record.error = error.message ?? String(error)
-        for (const unsubscribe of subscriptions) unsubscribe()
+        record.error = error?.message ?? String(error)
+        for (const unsubscribe of subscriptions.splice(0)) unsubscribe()
       }
     }
     return this.attendance
