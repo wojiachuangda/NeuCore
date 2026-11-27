@@ -1,0 +1,14 @@
+[
+  { "slot": "work:tasks", "plug": "base:crud", "file": "./src/crud/index.mjs" },
+  {
+    "slot": "work:web", "plug": "kind:web", "file": "./src/peripheral/index.mjs",
+    "deps": {
+      "routes": [
+        { "method": "POST", "path": "/tasks", "subsystem": "work", "entity": "task", "operation": "create" },
+        { "method": "GET", "path": "/tasks", "subsystem": "work", "entity": "task", "operation": "query" },
+        { "method": "PATCH", "path": "/tasks", "subsystem": "work", "entity": "task", "operation": "update" },
+        { "method": "DELETE", "path": "/tasks", "subsystem": "work", "entity": "task", "operation": "delete" }
+      ]
+    }
+  }
+]

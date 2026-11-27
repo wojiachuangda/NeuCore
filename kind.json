@@ -1,0 +1,27 @@
+{
+  "id": "neucore",
+  "kinds": [
+    {
+      "id": "task",
+      "fields": {
+        "name": { "type": "string", "required": true },
+        "status": { "type": "enum", "values": ["open", "done"], "default": "open" },
+        "parent": { "type": "ref" },
+        "note": { "type": "string" }
+      }
+    }
+  ],
+  "subsystems": [
+    {
+      "id": "work",
+      "modules": [
+        { "id": "tasks", "entities": ["task"], "crud": true },
+        {
+          "id": "web",
+          "kind": "kind:web",
+          "crudSends": { "task": ["create", "update", "delete", "query"] }
+        }
+      ]
+    }
+  ]
+}

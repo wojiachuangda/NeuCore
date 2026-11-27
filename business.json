@@ -1,0 +1,9 @@
+{
+  "task": {
+    "unique": ["name"],
+    "parent": "parent",
+    "references": { "parent": "clear" },
+    "lifecycle": { "field": "status", "initial": ["open"], "transitions": { "open": ["done"] } },
+    "states": { "done": { "required": ["note"], "readOnly": ["name"] } }
+  }
+}
