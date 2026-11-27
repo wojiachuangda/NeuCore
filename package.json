@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "start": "node start.mjs",
-    "check": "node check.mjs"
+    "check": "node check.mjs",
+    "test": "node test/self-test.mjs"
   },
   "exports": "./index.mjs"
 }

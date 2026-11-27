@@ -1,4 +1,4 @@
-import { defineKinds } from '../type/index.mjs'
+import { compileKinds } from '../type/index.mjs'
 
 export class SystemEntity {
   constructor(data) { Object.assign(this, data) }
@@ -25,11 +25,9 @@ export function buildSystemModel({ kind, mounts, business }, { messageType, crud
     else entities.add(entity.id)
   }
   if (!types) {
-    try {
-      types = defineKinds(kind?.kinds ?? [], undefined, kind?.values)
-    } catch (error) {
-      reject(error.message)
-    }
+    const compiled = compileKinds(kind?.kinds ?? [], kind?.values)
+    types = compiled.types
+    errors.push(...compiled.errors)
   }
   const definitions = array(kind?.subsystems, 'subsystems')
   const subsystems = new Map()

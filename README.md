@@ -2,7 +2,8 @@
 
 NeuCore 是以真源限制消息权限的 Node.js ESM 类库骨架。项目只使用 Node.js 内置模块。
 
-- `npm run check` 验证真源、总线、插座、迁移和 HTTP CRUD。
+- `npm run check` 只检查项目根目录的三份真源，按编号列出发现的错误。
+- `npm test` 使用 `test/fixtures/` 的独立真源跑框架自测，包括总线、装配、迁移和 HTTP CRUD。
 - `npm start` 装配示例插头并打印考勤牌。
 - `npm start -- --serve` 在本机 3000 端口运行示例。GET、POST、PATCH、DELETE 使用 `/tasks`，事件流使用 `/events`。POST 接收实体字段，PATCH 接收 `{ id, changes }`，DELETE 接收 `{ id }`。
 - 从 `index.mjs` 导入 `Core`、`Runtime`、存储和启动入口。源码按规格的前八层放在 `src/`，启动和检查入口放在根目录。
@@ -11,7 +12,7 @@ NeuCore 是以真源限制消息权限的 Node.js ESM 类库骨架。项目只�
 
 - `kind.json` 以 `kinds` 定义实体，按 `subsystems[].modules[]` 定义权限。模块的 `entities` 声明实体所有权。`crud: true` 为所拥有实体启用七个通用消息的处理或发布权限。`crudSends` 按实体和操作声明出站权限。普通消息仍直接声明在 `handles`、`publishes`、`subscribes`、`sends`，出站查询也使用 `sends`。
 - `mounts.json` 按数组顺序装配，每个条目指定 `slot`（子系统 ID）、`module`（模块 ID）、`plug`、`file` 和可选 `deps`。子系统的 `layer` 必须至少为 3 才可装配。省略时按第 3 层处理，旧版 `子系统:模块` 写法仍可读取。考勤牌分列插槽和模块，信封发送者仍保留模块标识。装配失败记入考勤牌，已登记的订阅会撤销，其余条目继续装配。
-- `business.json` 按实体配置 `unique`、`states`、`exclusive`、`parent`、`lifecycle` 和 `references`。关联策略为 `clear`、`cascade` 和 `restrict`，未配置删除策略的引用默认阻止删除。所有 `ref` 均须指向现有记录，`parent` 链禁止成环。删除提交后，主记录和级联删除记录各发 `deleted`，被清空引用的记录各发 `updated`。跨模块关联须在执行删除的模块中声明对应事件的 `publishes` 权限，运行时会在提交前核对。
+- `business.json` 按实体配置 `unique`、`states`、`exclusive`、`parent`、`lifecycle` 和 `references`。关联策略为 `clear`、`cascade` 和 `restrict`，未配置删除策略的引用默认阻止删除。所有 `ref` 均须指向现有记录。可加 `"to": "task"` 限定目标的实体种类，须精确匹配。`parent` 链禁止成环。删除提交后，主记录和级联删除记录各发 `deleted`，被清空引用的记录各发 `updated`。跨模块关联须在执行删除的模块中声明对应事件的 `publishes` 权限，运行时会在提交前核对。
 - 默认仓库为内存。服务模式的事件归档在 `.neucore/archive/`，按 UTC 日期分文件。自定义启动可传入 `FileStore` 和 `Archive`。FileStore 在单进程内通过切换记录目录提交，同一目录只支持一个写入进程。未变记录复用文件内容，提交后清理旧记录目录，迁移备份继续保留。可调用 `FileStore.prune()` 清理历史目录或重试清理。
 - 改版由宿主显式调用 `Runtime.Crud.migrate({ repository, types, business, steps })`。迁移计划按顺序使用 `rename`、`add`、`remove`、`replace`，并用目标版本的类型检查结果。整个批次验证成功后提交。
 - 查询上下文禁止经同一总线发出请求、事件或登记处理者，内置查询仅使用仓库读取。装配使用受信任的本地 ESM 插头，权限边界作用于框架提供的能力。
@@ -25,3 +26,5 @@ NeuCore 是以真源限制消息权限的 Node.js ESM 类库骨架。项目只�
 - **卸载插头**使用 `await runtime.socket.unmount(slot, module)`，例如 `unmount('work', 'clock')`。插座撤销订阅和受限总线权限，随后调用可选的清理函数。插头可从 `start(ctx)` 返回该函数。已进入处理函数的工作由插头自行结束。考勤牌通过 `runtime.attendance` 读取当前状态。
 - **重新插上**使用 `await runtime.socket.remount(slot, module)`。只接受 `stopped` 或 `failed`，对 `running`、`starting`、`stopping` 直接报错。它复用初次装配的模型和清单条目，重新加载插头入口文件、解析依赖并执行 `start(ctx)`。入口文件的静态依赖仍受 Node.js ESM 缓存管理。考勤牌保留拒绝记录，并在 `attempts` 累计装配次数。旧总线持续拒绝动作。网页插头脱离时 HTTP 返回 503，重新插上后恢复。初次装配失败也可恢复，已断开的事件流客户端需重新连接。
 - **时钟**使用 `base:clock` 插头。模块在 `publishes` 声明事件，每条 `deps.schedules` 计划指定 `name`、可选 `payload`，以及绝对时间 `at` 或相对延时 `afterMs`。可用正整数 `everyMs` 设置重复间隔，正整数 `times` 限制本次装配最多发几次。没有 `everyMs` 时最多发一次。重复发送按计划时间推进，错过的周期合并为一次，每次使用新信封。卸载取消计划，重插后相对延时和次数从头算。已过期的绝对单次计划跳过，已过期的绝对重复计划从下一个整周期开始。
+
+- 布尔字段使用 `{ "type": "boolean" }`，接受 JSON 的 `true` 和 `false`，可用 `"default": false` 设置默认值。

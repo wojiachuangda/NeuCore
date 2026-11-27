@@ -1,0 +1,38 @@
+{
+  "id": "neucore",
+  "values": {
+    "estimate": {
+      "fields": {
+        "amount": { "type": "number", "required": true },
+        "unit": { "type": "enum", "values": ["hours", "days"], "required": true }
+      }
+    }
+  },
+  "kinds": [
+    {
+      "id": "task",
+      "fields": {
+        "name": { "type": "string", "required": true },
+        "status": { "type": "enum", "values": ["open", "done"], "default": "open" },
+        "parent": { "type": "ref" },
+        "note": { "type": "string" },
+        "estimate": { "type": "value", "kind": "estimate" }
+      }
+    }
+  ],
+  "subsystems": [
+    {
+      "id": "work",
+      "layer": 3,
+      "modules": [
+        { "id": "tasks", "entities": ["task"], "crud": true },
+        { "id": "clock", "publishes": ["work.clock.started"] },
+        {
+          "id": "web",
+          "kind": "kind:web",
+          "crudSends": { "task": ["create", "update", "delete", "query"] }
+        }
+      ]
+    }
+  ]
+}

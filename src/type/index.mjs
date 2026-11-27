@@ -19,6 +19,7 @@ export class Registry {
 const checks = {
   string: value => typeof value === 'string',
   number: Number.isFinite,
+  boolean: value => typeof value === 'boolean',
   enum: (value, field) => field.values.includes(value),
   list: Array.isArray,
   ref: value => typeof value === 'string' && value.length > 0,
@@ -29,36 +30,49 @@ const reserved = new Set(['id', 'kind', 'createdAt', 'updatedAt', '__proto__', '
 const record = value => value !== null && typeof value === 'object' &&
   [Object.prototype, null].includes(Object.getPrototypeOf(value))
 
-function fieldValidator(fields, label, resolveValue, embedded = false) {
+function fieldChecks(fields, label, resolveValue, errors, entityIds = null) {
   if (!record(fields)) throw new TypeError('Expected fields: ' + label)
   const validators = new Map()
   for (const [name, field] of Object.entries(fields)) {
-    const path = label + '.' + name
-    if (reserved.has(name) || !record(field) || (embedded && field.type === 'ref')) {
-      throw new TypeError('Invalid field: ' + path)
-    }
-    let check
-    if (field.type === 'value') {
-      const validate = resolveValue(field.kind)
-      check = (value, path) => {
-        validate(value, path)
-        return true
-      }
-    } else {
-      if (!Object.hasOwn(checks, field.type) || (field.type === 'enum' && !Array.isArray(field.values))) {
+    try {
+      const path = label + '.' + name
+      if (reserved.has(name) || !record(field) || (!entityIds && field.type === 'ref')) {
         throw new TypeError('Invalid field: ' + path)
       }
-      check = value => checks[field.type](value, field)
+      if (field.type === 'ref' && Object.hasOwn(field, 'to') &&
+          (typeof field.to !== 'string' || !entityIds.has(field.to))) {
+        throw new TypeError('Unknown reference kind: ' + path + ' → ' + field.to)
+      }
+      let check
+      if (field.type === 'value') {
+        const validate = resolveValue(field.kind)
+        check = (value, path) => {
+          validate(value, path)
+          return true
+        }
+      } else {
+        if (!Object.hasOwn(checks, field.type)) throw new TypeError('Unknown field type: ' + path + ' (' + field.type + ')')
+        if (field.type === 'enum' && !Array.isArray(field.values)) {
+          throw new TypeError('Expected enum values: ' + path)
+        }
+        check = value => checks[field.type](value, field)
+      }
+      const validateField = (value, path) => {
+        if (value == null ? field.required : !check(value, path)) throw new TypeError('Invalid value: ' + path)
+      }
+      if (Object.hasOwn(field, 'default')) {
+        if (!entityIds) throw new TypeError('Set defaults on the containing value field: ' + path)
+        validateField(field.default, path)
+      }
+      validators.set(name, validateField)
+    } catch (error) {
+      errors.push(error)
     }
-    const validateField = (value, path) => {
-      if (value == null ? field.required : !check(value, path)) throw new TypeError('Invalid value: ' + path)
-    }
-    if (Object.hasOwn(field, 'default')) {
-      if (embedded) throw new TypeError('Set defaults on the containing value field: ' + path)
-      validateField(field.default, path)
-    }
-    validators.set(name, validateField)
   }
+  return validators
+}
+
+function fieldValidator(validators, label) {
   return (values, path = label) => {
     if (!record(values)) throw new TypeError('Invalid value: ' + path)
     for (const name of Object.keys(values)) {
@@ -68,8 +82,11 @@ function fieldValidator(fields, label, resolveValue, embedded = false) {
   }
 }
 
-function valueValidators(definitions) {
-  if (!record(definitions)) throw new TypeError('Expected named value definitions')
+function valueValidators(definitions, errors) {
+  if (!record(definitions)) {
+    errors.push(new TypeError('Expected named value definitions'))
+    definitions = {}
+  }
   const pending = new Set()
   const validators = new Map()
   const resolve = name => {
@@ -77,43 +94,79 @@ function valueValidators(definitions) {
     if (pending.has(name)) throw new Error('Value kind cycle: ' + name)
     if (validators.has(name)) return validators.get(name)
     pending.add(name)
-    const validate = fieldValidator(definitions[name]?.fields, name, resolve, true)
-    pending.delete(name)
-    validators.set(name, validate)
-    return validate
+    try {
+      const validate = fieldValidator(fieldChecks(definitions[name]?.fields, name, resolve, errors), name)
+      validators.set(name, validate)
+      return validate
+    } finally {
+      pending.delete(name)
+    }
   }
-  for (const name of Object.keys(definitions)) resolve(name)
+  for (const name of Object.keys(definitions)) {
+    try {
+      resolve(name)
+    } catch (error) {
+      errors.push(error)
+    }
+  }
   return resolve
 }
 
-export function defineKinds(definitions, registry = new Registry(), values = {}) {
-  const resolveValue = valueValidators(structuredClone(values))
-  const pending = new Map(definitions.map(definition => [definition.id, definition]))
-  if (pending.size !== definitions.length) throw new Error('Duplicate kind')
+export function compileKinds(definitions, values = {}) {
+  const errors = []
+  const resolveValue = valueValidators(structuredClone(values), errors)
+  const pending = new Map()
+  if (!Array.isArray(definitions)) errors.push(new TypeError('kinds must be an array'))
+  for (const definition of Array.isArray(definitions) ? definitions : []) {
+    const id = definition?.id
+    if (typeof id !== 'string' || !/^[a-z][a-z0-9_-]*$/i.test(id) || pending.has(id)) {
+      errors.push(new Error('Invalid or duplicate kind: ' + id))
+    } else pending.set(id, definition)
+  }
+  const ids = new Set(pending.keys())
   const types = new Map()
-  for (const { id, extends: parent } of pending.values()) {
-    if (!/^[a-z][a-z0-9_-]*$/i.test(id ?? '')) throw new Error('Invalid kind id: ' + id)
-    if (parent && !pending.has(parent)) throw new Error('Unknown parent: ' + parent)
+  const checksByKind = new Map()
+  for (const [id, definition] of pending) {
+    if (definition.extends != null && !ids.has(definition.extends)) {
+      errors.push(new Error('Unknown parent: ' + id + ' → ' + definition.extends))
+    }
+    try {
+      const fields = structuredClone(definition.fields ?? {})
+      checksByKind.set(id, fieldChecks(fields, id, resolveValue, errors, ids))
+    } catch (error) {
+      errors.push(error)
+    }
   }
   while (pending.size) {
     const count = pending.size
     for (const [id, definition] of pending) {
       const parent = definition.extends
-      if (parent && !types.has(parent)) continue
+      if (pending.has(parent)) continue
       const Base = types.get(parent) ?? class {}
       const fields = structuredClone({ ...Base.fields, ...definition.fields })
-      const validate = fieldValidator(fields, id, resolveValue)
+      const checks = new Map([...(checksByKind.get(parent) ?? []), ...(checksByKind.get(id) ?? [])])
+      checksByKind.set(id, checks)
+      const validate = fieldValidator(checks, id)
       class Kind extends Base {
         static kind = id
         static get fields() { return structuredClone(fields) }
         static validate(values) { validate(values) }
       }
-      registry.register(Kind)
       types.set(id, Kind)
       pending.delete(id)
     }
-    if (pending.size === count) throw new Error('Inheritance cycle: ' + [...pending.keys()].join(', '))
+    if (pending.size === count) {
+      errors.push(new Error('Inheritance cycle: ' + [...pending.keys()].join(', ')))
+      break
+    }
   }
+  return { types, errors }
+}
+
+export function defineKinds(definitions, registry = new Registry(), values = {}) {
+  const { types, errors } = compileKinds(definitions, values)
+  if (errors.length) throw new AggregateError(errors, errors.map(error => error.message).join('; '))
+  for (const Type of types.values()) registry.register(Type)
   return types
 }
 

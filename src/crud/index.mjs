@@ -37,8 +37,11 @@ function validate(types, business, record, previous, records) {
     if (pair.filter(field => present(record[field])).length > 1) throw invalid('Mutually exclusive fields: ' + pair.join(', '))
   }
   for (const [field, definition] of Object.entries(types.get(record.kind).fields)) {
-    if (definition.type === 'ref' && record[field] != null && !records.has(record[field])) {
-      throw invalid('Missing reference target: ' + field + ' → ' + record[field])
+    if (definition.type !== 'ref' || record[field] == null) continue
+    const target = records.get(record[field])
+    if (!target) throw invalid('Missing reference target: ' + field + ' → ' + record[field])
+    if (definition.to !== undefined && target.kind !== definition.to) {
+      throw invalid('Wrong reference kind: ' + field + ' requires ' + definition.to)
     }
   }
   const visited = new Set()

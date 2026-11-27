@@ -2,8 +2,26 @@ import { AsyncResource } from 'node:async_hooks'
 import { RuntimeError } from '../message/error.mjs'
 import { buildSystemModel, mountTarget } from '../model/index.mjs'
 import { Envelope } from '../message/envelope.mjs'
-import { crudMessages, createMessageType, rejected } from '../message/messages.mjs'
+import { crudMessages, createMessageType, messageType as defaultMessageType, rejected } from '../message/messages.mjs'
 import { Bus } from '../bus/index.mjs'
+
+export function validateSource(source, types) {
+  let messageType = defaultMessageType
+  const errors = []
+  try {
+    messageType = createMessageType(source.kind?.eventVerbs)
+  } catch (error) {
+    errors.push(error)
+  }
+  let model
+  try {
+    model = buildSystemModel(source, { messageType, crudMessages, types })
+  } catch (error) {
+    errors.push(...(error instanceof AggregateError ? error.errors : [error]))
+  }
+  if (errors.length) throw new AggregateError(errors, 'Invalid system model')
+  return { ...model, messageType }
+}
 
 export class Socket {
   #bus
@@ -47,10 +65,11 @@ export class Socket {
     return this.#attach(mount)
   }
 
-  async mount(source, { load, types, dependencies = entry => structuredClone(entry.deps ?? {}), observe } = {}) {
+  async mount(source, { load, types, registry, dependencies = entry => structuredClone(entry.deps ?? {}), observe } = {}) {
     if (this.#started) throw new Error('Socket already mounted')
-    const messageType = createMessageType(source.kind?.eventVerbs)
-    const { modules, subsystems, owners } = buildSystemModel(source, { messageType, crudMessages, types })
+    const model = validateSource(source, types)
+    const { modules, subsystems, owners, messageType } = model
+    for (const Type of model.types.values()) registry?.register(Type)
     const entries = structuredClone(source.mounts)
     this.#bus = new Bus(messageType)
     this.#started = true
@@ -66,7 +85,7 @@ export class Socket {
       const record = { ...target, plug: entry.plug, attempts: 0, state: 'starting', rejections: [] }
       this.#attendance.push(record)
       const mount = {
-        record, entry, sender, module, messageType, load, dependencies, observe,
+        record, entry, sender, module, messageType, load, dependencies, observe, types: model.types,
         slot: Object.freeze({
           id: target.slot, subsystem: target.slot, module: target.module,
           layer: subsystems.get(target.slot).layer, kind: module.kind,
@@ -81,7 +100,7 @@ export class Socket {
   }
 
   async #attach(mount) {
-    const { record, entry, sender, module, slot, messageType, load, dependencies, observe, ownerOf } = mount
+    const { record, entry, sender, module, slot, messageType, load, dependencies, observe, ownerOf, types } = mount
     const subscriptions = []
     mount.subscriptions = subscriptions
     record.attempts++
@@ -127,6 +146,7 @@ export class Socket {
       if (plugin.plug !== entry.plug || typeof plugin.start !== 'function') throw new Error('Invalid plug export')
       const deps = await dependencies(structuredClone(entry), slot, {
         ownerOf,
+        types: new Map(types),
         assertPublish: name => authorize('publishes', name),
       })
       const cleanup = await plugin.start(Object.freeze({ bus, core: Object.freeze({ envelope, crudMessages, messageType }), deps, slot }))
