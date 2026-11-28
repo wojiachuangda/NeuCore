@@ -7,6 +7,7 @@ const irregular = new Set(['began', 'built', 'came', 'caught', 'chose', 'cut', '
   'shown', 'spoken', 'stolen', 'swum', 'taken', 'thrown', 'torn', 'worn', 'written'])
 const baseForms = new Set(['need', 'feed', 'seed', 'speed', 'bleed', 'breed', 'exceed', 'proceed', 'succeed', 'embed'])
 
+export const socketQuery = 'runtime.socket.query'
 export const rejected = 'runtime.socket.rejected'
 
 export function createMessageType(eventVerbs = []) {

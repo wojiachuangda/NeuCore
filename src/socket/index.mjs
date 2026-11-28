@@ -2,7 +2,7 @@ import { AsyncResource } from 'node:async_hooks'
 import { RuntimeError } from '../message/error.mjs'
 import { buildSystemModel, mountTarget } from '../model/index.mjs'
 import { Envelope } from '../message/envelope.mjs'
-import { crudMessages, createMessageType, messageType as defaultMessageType, rejected } from '../message/messages.mjs'
+import { crudMessages, createMessageType, messageType as defaultMessageType, rejected, socketQuery } from '../message/messages.mjs'
 import { Bus } from '../bus/index.mjs'
 
 export function validateSource(source, types) {
@@ -15,7 +15,7 @@ export function validateSource(source, types) {
   }
   let model
   try {
-    model = buildSystemModel(source, { messageType, crudMessages, types })
+    model = buildSystemModel(source, { messageType, crudMessages, types, reservedHandler: socketQuery })
   } catch (error) {
     errors.push(...(error instanceof AggregateError ? error.errors : [error]))
   }
@@ -72,6 +72,14 @@ export class Socket {
     for (const Type of model.types.values()) registry?.register(Type)
     const entries = model.mounts
     this.#bus = new Bus(messageType)
+    this.#bus.subscribe(socketQuery, ({ payload }) => this.#attendance
+      .filter(({ slot, module }) => (payload?.slot === undefined || payload.slot === slot) &&
+        (payload?.module === undefined || payload.module === module))
+      .map(({ slot, module, plug, state, attempts, lastMountedAt, error, rejections }) => ({
+        slot, module, plug, state, attempts, lastMountedAt,
+        ...(error === undefined ? {} : { error }),
+        rejectionCount: rejections.length,
+      })))
     this.#started = true
     for (const name of new Set([rejected, ...Array.from(modules.values()).flatMap(module =>
       module.capabilities.filter(item => item.action === 'publishes').map(item => item.name))])) {
@@ -82,7 +90,7 @@ export class Socket {
       const target = mountTarget(entry)
       const sender = target.slot + ':' + target.module
       const module = modules.get(sender)
-      const record = { ...target, plug: entry.plug, attempts: 0, state: 'starting', rejections: [] }
+      const record = { ...target, plug: entry.plug, attempts: 0, state: 'starting', lastMountedAt: null, rejections: [] }
       this.#attendance.push(record)
       const mount = {
         record, entry, sender, module, messageType, load, dependencies, observe, types: model.types,
@@ -115,7 +123,8 @@ export class Socket {
       const detail = { action, name, time: new Date().toISOString() }
       record.rejections.push(detail)
       void this.#report(envelope(rejected, detail))
-      throw new RuntimeError('FORBIDDEN', 'Socket rejected ' + action + ': ' + name)
+      throw new RuntimeError('FORBIDDEN', 'Socket rejected ' + action + ': ' + name,
+        { rule: 'forbidden', action, name: name ?? null, sender })
     }
     const send = async (operation, action, message) => {
       authorize(action, message?.name)
@@ -151,6 +160,7 @@ export class Socket {
       })
       const cleanup = await plugin.start(Object.freeze({ bus, core: Object.freeze({ envelope, crudMessages, messageType }), deps, slot }))
       if (typeof cleanup === 'function') mount.cleanup = cleanup
+      record.lastMountedAt = new Date().toISOString()
       record.state = 'running'
     } catch (error) {
       record.state = 'failed'

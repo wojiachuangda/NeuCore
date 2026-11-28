@@ -9,7 +9,7 @@ export class SubSystem extends SystemEntity {}
 export class Module extends SystemEntity {}
 export class Capability extends SystemEntity {}
 
-export function buildSystemModel({ kind, mounts, business }, { messageType, crudMessages, types }) {
+export function buildSystemModel({ kind, mounts, business }, { messageType, crudMessages, types, reservedHandler }) {
   const errors = []
   const reject = message => errors.push(new Error(message))
   const { invalidKinds, invalidMounts } = validateSourceKeys({ kind, mounts, business }, reject)
@@ -65,6 +65,7 @@ export function buildSystemModel({ kind, mounts, business }, { messageType, crud
       for (const action of ['handles', 'publishes', 'subscribes', 'sends']) {
         for (const name of array(entry[action] ?? [], key + '.' + action)) {
           try {
+            if (action === 'handles' && name === reservedHandler) throw new Error('Runtime-owned handler')
             const isEvent = messageType(name) === 'event'
             if (isEvent !== ['publishes', 'subscribes'].includes(action)) throw new Error('Wrong message type')
             module.capabilities.push(new Capability({ action, name }))

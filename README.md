@@ -49,6 +49,31 @@ NeuCore 是以真源限制消息权限的 Node.js ESM 类库骨架。项目只�
 
 所有入口共用一个 HTTP 服务。方法和路径的组合必须唯一，冲突时 `npm run check` 会列出两个模块。每条路由使用所属模块的署名、权限和正文上限。卸载某个模块时，它的路由返回 503，重插后恢复。全局 `GET /events` 由服务统一处理，只要还有一个网页入口在运行，已有事件流就会继续接收事件。
 
+## 错误详情与考勤查询
+
+业务错误沿用原来的 `code` 和英文消息。调用 `bus.request` 或 `bus.query` 时读 `error.details`。通过 HTTP 调用时读响应的 `details`，可按 `rule` 本地化提示。HTTP 500 仍只返回通用的 `code` 和 `error`。
+
+| `details.rule` | 额外字段 |
+| --- | --- |
+| `unique` | `entity`、`fields`、`conflictWith`（已有记录编号） |
+| `restrict` | `entity`、`id`、`blockedBy`（按引用实体和栏位分组，每组含 `entity`、`field`、`ids`） |
+| `lifecycle` | `entity`、`field`、`from`、`to`、`allowed`（新建时 `from` 为 `null`，允许值为初始状态） |
+| `required` | `entity`、`field`，由状态规则触发时另有 `state` |
+| `readOnly` | `entity`、`field`、`state`（触发只读的状态） |
+| `exclusive` | `entity`、`fields` |
+| `reference` | `entity`、`field`、`target`、`to`（未限制目标类别时为 `null`） |
+| `parentCycle` | `entity`、`field`、`id`（再次遇到的记录编号） |
+| `invalidValue` | `entity`、`field`、`expected`，枚举字段另有 `values` |
+| `unknownField` | `entity`、`field` |
+| `notFound` | `entity`、`id` |
+| `forbidden` | `action`、`name`、`sender` |
+
+嵌套零件使用 `estimate.amount` 这样的栏位路径。整个请求对象值不合法时，`field` 可为 `null`。
+
+考勤使用只读消息 `runtime.socket.query`。在调用模块的 `sends` 中声明该消息，再通过受限总线查询。网页模块可在 `deps.routes` 加入 `{ "method": "GET", "path": "/attendance", "name": "runtime.socket.query" }`。运行时负责处理，模块无需登记 `handles`。
+
+查询返回数组，每项有 `slot`、`module`、`plug`、`state`、`attempts`、`rejectionCount`、`lastMountedAt`。`lastMountedAt` 是最近一次成功装配的 ISO 时间，从未成功时为 `null`。考勤项有错误原因时包含 `error`。可用 `{ slot, module }` 或 `?slot=work&module=tasks` 筛选，结果仍为数组。参数 `deps` 和单次拒绝记录不进入查询答复。
+
 ## 真源键名单
 
 业务规则引用的栏位必须存在于实体定义中。生命周期栏位是 `enum` 时，初始值、流转来源与目标以及状态规则的状态名都必须属于该枚举。

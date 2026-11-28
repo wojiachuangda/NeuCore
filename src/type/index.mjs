@@ -30,6 +30,14 @@ const reserved = new Set(['id', 'kind', 'createdAt', 'updatedAt', '__proto__', '
 const record = value => value !== null && typeof value === 'object' &&
   [Object.prototype, null].includes(Object.getPrototypeOf(value))
 
+class FieldError extends TypeError {
+  constructor(message, path, rule, extra) {
+    super(message)
+    const [entity, ...parts] = path.split('.')
+    this.details = { rule, entity, field: parts.join('.') || null, ...extra }
+  }
+}
+
 function fieldChecks(fields, label, resolveValue, errors, entityIds = null) {
   if (!record(fields)) throw new TypeError('Expected fields: ' + label)
   const validators = new Map()
@@ -58,7 +66,15 @@ function fieldChecks(fields, label, resolveValue, errors, entityIds = null) {
         check = value => checks[field.type](value, field)
       }
       const validateField = (value, path) => {
-        if (value == null ? field.required : !check(value, path)) throw new TypeError('Invalid value: ' + path)
+        if (value == null) {
+          if (field.required) throw new FieldError('Invalid value: ' + path, path, 'required')
+          return
+        }
+        if (!check(value, path)) {
+          const extra = { expected: field.type }
+          if (field.type === 'enum') extra.values = structuredClone(field.values)
+          throw new FieldError('Invalid value: ' + path, path, 'invalidValue', extra)
+        }
       }
       if (Object.hasOwn(field, 'default')) {
         if (!entityIds) throw new TypeError('Set defaults on the containing value field: ' + path)
@@ -74,9 +90,12 @@ function fieldChecks(fields, label, resolveValue, errors, entityIds = null) {
 
 function fieldValidator(validators, label) {
   return (values, path = label) => {
-    if (!record(values)) throw new TypeError('Invalid value: ' + path)
+    if (!record(values)) throw new FieldError('Invalid value: ' + path, path, 'invalidValue', { expected: 'object' })
     for (const name of Object.keys(values)) {
-      if (!validators.has(name)) throw new TypeError('Unknown field: ' + path + '.' + name)
+      if (!validators.has(name)) {
+        const field = path + '.' + name
+        throw new FieldError('Unknown field: ' + field, field, 'unknownField')
+      }
     }
     for (const [name, validate] of validators) validate(values[name], path + '.' + name)
   }

@@ -7,12 +7,12 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Registry, defineKinds, newInstance } from '../src/type/index.mjs'
 import { buildSystemModel } from '../src/model/index.mjs'
-import { crudMessages, messageType } from '../src/message/messages.mjs'
+import { crudMessages, messageType, socketQuery } from '../src/message/messages.mjs'
 import { Envelope } from '../src/message/envelope.mjs'
 import { Bus } from '../src/bus/index.mjs'
 import { Socket, validateSource } from '../src/socket/index.mjs'
 import { Archive, FileStore, MemoryStore } from '../src/storage/index.mjs'
-import { migrate } from '../src/crud/index.mjs'
+import { migrate, start as startCrud } from '../src/crud/index.mjs'
 import { Clock } from '../src/peripheral/index.mjs'
 import { readSource, start } from '../start.mjs'
 
@@ -395,6 +395,13 @@ try {
   const httpSource = structuredClone(source)
   task(httpSource).fields.tenantId = { type: 'string' }
   task(httpSource).fields.folderId = { type: 'string' }
+  task(httpSource).fields.guard = { type: 'ref', to: 'task' }
+  task(httpSource).fields.alternative = { type: 'string' }
+  task(httpSource).fields.status.values.push('registered', 'assigned', 'working', 'cancelled')
+  httpSource.business.task.lifecycle.initial.push('registered')
+  httpSource.business.task.lifecycle.transitions.registered = ['assigned', 'cancelled']
+  httpSource.business.task.exclusive = [['note', 'alternative']]
+  httpSource.business.task.references.guard = 'restrict'
   httpSource.business.task.unique.push(['tenantId', 'folderId'])
   const linkNames = crudMessages({ subsystem: 'related', entity: 'link' })
   httpSource.kind.kinds.push({
@@ -408,13 +415,16 @@ try {
   })
   const [work] = httpSource.kind.subsystems
   work.modules[0].publishes = [linkNames.deleted]
-  work.modules.find(module => module.id === 'web').crudSends.link = ['create', 'query']
+  const workWeb = work.modules.find(module => module.id === 'web')
+  workWeb.crudSends.link = ['create', 'query']
+  workWeb.sends = [socketQuery]
   httpSource.business.link = { references: { target: 'cascade' } }
   httpSource.mounts.push({ slot: 'related', module: 'links', plug: 'base:crud', file: './src/crud/index.mjs' })
   const web = httpSource.mounts.find(entry => entry.plug === 'kind:web')
   web.deps.routes.push(
     { method: 'POST', path: '/links', name: linkNames.create },
     { method: 'GET', path: '/links', name: linkNames.query },
+    { method: 'GET', path: '/attendance', name: socketQuery },
   )
   web.deps.maxBodyBytes = 1024
   web.deps.routes.push({ method: 'POST', path: '/denied', name: 'work.other.delete.requested' })
@@ -431,7 +441,17 @@ try {
     })
   }
   const docMount = httpSource.mounts.find(entry => entry.slot === 'doc')
-  docMount.deps.routes.push({ method: 'POST', path: '/doc/denied', name: names.delete })
+  docMount.deps.routes.push(
+    { method: 'POST', path: '/doc/denied', name: names.delete },
+    { method: 'GET', path: '/doc/attendance', name: socketQuery },
+  )
+  const failingFile = pathToFileURL(join(scratch, 'failing-plug.mjs'))
+  await writeFile(failingFile, "throw new Error('plug failed to start')")
+  work.modules.push({ id: 'failure' })
+  httpSource.mounts.push({
+    slot: 'work', module: 'failure', plug: 'test:failure', file: failingFile.href,
+    deps: { secret: 'fixture-private-parameter' },
+  })
   const conflicting = structuredClone(httpSource)
   for (const owner of ['doc', 'project']) {
     conflicting.mounts.find(entry => entry.slot === owner).deps.routes.push({
@@ -450,7 +470,7 @@ try {
   }
   const repository = new TestRepository()
   const runtime = await start({ source: httpSource, repository, archive: new Archive(directory) })
-  assert.ok(runtime.attendance.every(entry => entry.state === 'running'))
+  assert.ok(runtime.attendance.every(entry => entry.state === (entry.module === 'failure' ? 'failed' : 'running')))
   runtime.server.listen(0, '127.0.0.1')
   await once(runtime.server, 'listening')
   const url = 'http://127.0.0.1:' + runtime.server.address().port + '/tasks'
@@ -551,8 +571,9 @@ try {
       assert.equal(emitted.length, 1)
     }
     const firstPair = { tenantId: 'tenant-a', folderId: 'folder-a' }
-    await http('POST', { name: 'first pair', ...firstPair })
-    const duplicate = { code: 'CONFLICT', error: 'Duplicate value: tenantId + folderId' }
+    const first = await http('POST', { name: 'first pair', ...firstPair })
+    const duplicate = { code: 'CONFLICT', error: 'Duplicate value: tenantId + folderId',
+      details: { rule: 'unique', entity: 'task', fields: ['tenantId', 'folderId'], conflictWith: first.id } }
     assert.deepEqual(await http('POST', { name: 'duplicate pair', ...firstPair }, 409), duplicate)
     const otherFolder = await http('POST', { name: 'other folder', ...firstPair, folderId: 'folder-b' })
     await http('POST', { name: 'other tenant', ...firstPair, tenantId: 'tenant-b' })
@@ -560,10 +581,105 @@ try {
     assert.equal((await http('GET')).find(task => task.id === otherFolder.id).folderId, 'folder-b')
     assert.deepEqual(await http('POST', {
       name: 'first pair', tenantId: 'tenant-c', folderId: 'folder-c',
-    }, 409), { code: 'CONFLICT', error: 'Duplicate value: name' })
+    }, 409), { code: 'CONFLICT', error: 'Duplicate value: name',
+      details: { rule: 'unique', entity: 'task', fields: ['name'], conflictWith: first.id } })
     for (const [index, folderId] of [undefined, null, ''].entries()) {
       await http('POST', { name: 'partial pair ' + index, tenantId: 'tenant-a', folderId })
     }
+
+    const detailsOf = async (method, body, status) => (await http(method, body, status)).details
+    const registered = await http('POST', { name: 'registered task', status: 'registered' })
+    assert.deepEqual(await detailsOf('PATCH', { id: registered.id, changes: { status: 'working' } }, 400), {
+      rule: 'lifecycle', entity: 'task', field: 'status', from: 'registered', to: 'working', allowed: ['assigned', 'cancelled'],
+    })
+    assert.deepEqual(await detailsOf('POST', { name: 'bad initial state', status: 'working' }, 400), {
+      rule: 'lifecycle', entity: 'task', field: 'status', from: null, to: 'working', allowed: ['open', 'registered'],
+    })
+    assert.deepEqual(await detailsOf('POST', {}, 400), {
+      rule: 'required', entity: 'task', field: 'name',
+    })
+    assert.deepEqual(await detailsOf('PATCH', { id: first.id, changes: { status: 'done' } }, 400), {
+      rule: 'required', entity: 'task', field: 'note', state: 'done',
+    })
+    assert.deepEqual(await detailsOf('PATCH', { id: child.id, changes: { name: 'edit child' } }, 400), {
+      rule: 'readOnly', entity: 'task', field: 'name', state: 'done',
+    })
+    assert.deepEqual(await detailsOf('POST', { name: 'exclusive', note: 'one', alternative: 'two' }, 400), {
+      rule: 'exclusive', entity: 'task', fields: ['note', 'alternative'],
+    })
+    assert.deepEqual(await detailsOf('POST', { name: 'missing reference', guard: 'none' }, 400), {
+      rule: 'reference', entity: 'task', field: 'guard', target: 'none', to: 'task',
+    })
+    assert.deepEqual(await detailsOf('PATCH', { id: first.id, changes: { parent: first.id } }, 400), {
+      rule: 'parentCycle', entity: 'task', field: 'parent', id: first.id,
+    })
+    assert.deepEqual(await detailsOf('PATCH', { id: first.id, changes: { status: 'invalid' } }, 400), {
+      rule: 'invalidValue', entity: 'task', field: 'status', expected: 'enum',
+      values: ['open', 'done', 'registered', 'assigned', 'working', 'cancelled'],
+    })
+    assert.deepEqual(await detailsOf('POST', { name: 'nested', estimate: { amount: 'bad', unit: 'days' } }, 400), {
+      rule: 'invalidValue', entity: 'task', field: 'estimate.amount', expected: 'number',
+    })
+    assert.deepEqual(await detailsOf('POST', { name: 'unknown field', typo: true }, 400), {
+      rule: 'unknownField', entity: 'task', field: 'typo',
+    })
+    assert.deepEqual(await detailsOf('DELETE', { id: 'none' }, 404), {
+      rule: 'notFound', entity: 'task', id: 'none',
+    })
+    const left = await http('POST', { name: 'guard left', guard: first.id })
+    const right = await http('POST', { name: 'guard right', guard: first.id })
+    assert.deepEqual(await detailsOf('DELETE', { id: first.id }, 409), {
+      rule: 'restrict', entity: 'task', id: first.id,
+      blockedBy: [{ entity: 'task', field: 'guard', ids: [left.id, right.id] }],
+    })
+
+    const attendanceUrl = new URL('/attendance', url)
+    const attendanceResponse = await fetch(attendanceUrl)
+    assert.equal(attendanceResponse.status, 200)
+    const publicAttendance = await attendanceResponse.json()
+    assert.equal(publicAttendance.length, runtime.attendance.length)
+    const failed = publicAttendance.find(entry => entry.module === 'failure')
+    assert.deepEqual(failed, {
+      slot: 'work', module: 'failure', plug: 'test:failure', attempts: 1, state: 'failed',
+      lastMountedAt: null, error: 'plug failed to start', rejectionCount: 0,
+    })
+    const running = publicAttendance.find(entry => entry.module === 'tasks')
+    assert.equal(running.state, 'running')
+    assert.ok(Number.isFinite(Date.parse(running.lastMountedAt)))
+    assert.ok(publicAttendance.every(entry => !('deps' in entry) && !('rejections' in entry)))
+    const deniedQuery = await fetch(new URL('/doc/attendance', url))
+    assert.equal(deniedQuery.status, 403)
+    assert.deepEqual((await deniedQuery.json()).details, {
+      rule: 'forbidden', action: 'sends', name: socketQuery, sender: 'doc:web',
+    })
+    await runtime.socket.unmount('project', 'web')
+    const [stopped] = await (await fetch(attendanceUrl + '?slot=project&module=web')).json()
+    assert.equal(stopped.state, 'stopped')
+    const [docStatus] = await (await fetch(attendanceUrl + '?slot=doc&module=web')).json()
+    assert.equal(docStatus.rejectionCount, 1)
+    assert.equal((await runtime.socket.remount('project', 'web')).state, 'running')
+
+    const probeSource = structuredClone(httpSource)
+    probeSource.mounts = probeSource.mounts.filter(entry => entry.plug === 'base:crud' && entry.slot === 'work')
+    probeSource.mounts.push({ slot: 'work', module: 'web', plug: 'test:probe', file: './probe.mjs' })
+    let busError
+    await new Socket().mount(probeSource, {
+      load: async file => file === './probe.mjs' ? {
+        plug: 'test:probe',
+        async start({ bus, core }) {
+          try {
+            await bus.request(core.envelope(names.create, { name: 'bus duplicate', ...firstPair }))
+          } catch (error) {
+            busError = error
+          }
+        },
+      } : { plug: 'base:crud', start: startCrud },
+      dependencies: (_entry, _slot, { types, ownerOf, assertPublish }) => ({
+        repository, types, ownerOf, assertPublish, business: httpSource.business,
+      }),
+    })
+    assert.equal(busError?.code, 'CONFLICT')
+    assert.deepEqual(busError?.details, duplicate.details)
 
     const restoredStream = await fetch(new URL('/events', url), { signal: AbortSignal.timeout(5000) })
     eventReader = restoredStream.body.getReader()

@@ -6,13 +6,15 @@ export const plug = 'base:crud'
 
 const present = value => value !== undefined && value !== null && value !== ''
 const reserved = new Set(['id', 'kind', 'createdAt', 'updatedAt', '__proto__', 'constructor', 'prototype'])
-const invalid = message => new RuntimeError('INVALID', message)
-const missing = id => new RuntimeError('NOT_FOUND', 'Unknown record: ' + id)
+const invalid = (message, details) => new RuntimeError('INVALID', message, details)
+const missing = (entity, id) => new RuntimeError('NOT_FOUND', 'Unknown record: ' + id,
+  { rule: 'notFound', entity, id: id ?? null })
 const byId = records => new Map(records.map(record => [record.id, record]))
 const fieldsOf = ({ id, kind, createdAt, updatedAt, ...fields }) => fields
 
 function validate(types, business, record, previous, records) {
-  const rules = business[record.kind] ?? {}
+  const entity = record.kind
+  const rules = business[entity] ?? {}
   const { unique = [], states = {}, exclusive = [], lifecycle } = rules
   for (const rule of unique) {
     const fields = Array.isArray(rule) ? rule : [rule]
@@ -20,44 +22,58 @@ function validate(types, business, record, previous, records) {
     for (const other of records.values()) {
       if (other.id !== record.id && other.kind === record.kind &&
           fields.every(field => other[field] === record[field])) {
-        throw new RuntimeError('CONFLICT', 'Duplicate value: ' + fields.join(' + '))
+        throw new RuntimeError('CONFLICT', 'Duplicate value: ' + fields.join(' + '),
+          { rule: 'unique', entity, fields, conflictWith: other.id })
       }
     }
   }
   const state = lifecycle?.field ?? 'status'
   const prior = previous?.[state]
   const current = record[state]
-  if (lifecycle && (previous
-    ? prior !== current && !lifecycle.transitions?.[prior]?.includes(current)
-    : !lifecycle.initial.includes(current))) throw invalid('Invalid lifecycle transition')
+  if (lifecycle) {
+    const allowed = previous ? lifecycle.transitions?.[prior] ?? [] : lifecycle.initial
+    if ((!previous || prior !== current) && !allowed.includes(current)) {
+      throw invalid('Invalid lifecycle transition',
+        { rule: 'lifecycle', entity, field: state, from: prior ?? null, to: current ?? null, allowed: [...allowed] })
+    }
+  }
   for (const field of states[current]?.required ?? []) {
-    if (!present(record[field])) throw invalid('Required field: ' + field)
+    if (!present(record[field])) throw invalid('Required field: ' + field, { rule: 'required', entity, field, state: current ?? null })
   }
   const readOnly = new Set([...(states[prior]?.readOnly ?? []), ...(states[current]?.readOnly ?? [])])
   for (const field of readOnly) {
-    if (previous && JSON.stringify(previous[field]) !== JSON.stringify(record[field])) throw invalid('Read-only field: ' + field)
+    if (previous && JSON.stringify(previous[field]) !== JSON.stringify(record[field])) {
+      const lockedState = states[prior]?.readOnly?.includes(field) ? prior : current
+      throw invalid('Read-only field: ' + field, { rule: 'readOnly', entity, field, state: lockedState ?? null })
+    }
   }
   for (const pair of exclusive) {
-    if (pair.filter(field => present(record[field])).length > 1) throw invalid('Mutually exclusive fields: ' + pair.join(', '))
+    if (pair.filter(field => present(record[field])).length > 1) {
+      throw invalid('Mutually exclusive fields: ' + pair.join(', '), { rule: 'exclusive', entity, fields: [...pair] })
+    }
   }
   for (const [field, definition] of Object.entries(types.get(record.kind).fields)) {
     if (definition.type !== 'ref' || record[field] == null) continue
     const target = records.get(record[field])
-    if (!target) throw invalid('Missing reference target: ' + field + ' → ' + record[field])
+    const details = { rule: 'reference', entity, field, target: record[field], to: definition.to ?? null }
+    if (!target) throw invalid('Missing reference target: ' + field + ' → ' + record[field], details)
     if (definition.to !== undefined && target.kind !== definition.to) {
-      throw invalid('Wrong reference kind: ' + field + ' requires ' + definition.to)
+      throw invalid('Wrong reference kind: ' + field + ' requires ' + definition.to, details)
     }
   }
   const visited = new Set()
   for (let cursor = record; cursor;) {
-    if (visited.has(cursor.id)) throw invalid('Parent cycle: ' + cursor.id)
-    visited.add(cursor.id)
     const parent = business[cursor.kind]?.parent
+    if (visited.has(cursor.id)) {
+      throw invalid('Parent cycle: ' + cursor.id,
+        { rule: 'parentCycle', entity, field: rules.parent ?? parent, id: cursor.id })
+    }
+    visited.add(cursor.id)
     cursor = parent ? records.get(cursor[parent]) : undefined
   }
 }
 
-function recordsAfterDeletion(records, id, types, business) {
+function recordsAfterDeletion(records, { id, kind }, types, business) {
   const deleted = new Set([id])
   const referenceFields = new Map(Array.from(types, ([kind, Type]) =>
     [kind, Object.entries(Type.fields).filter(([, field]) => field.type === 'ref').map(([name]) => name)]))
@@ -74,12 +90,25 @@ function recordsAfterDeletion(records, id, types, business) {
       }
     }
   } while (changed)
+  const survivors = records.filter(record => !deleted.has(record.id))
+  const blockers = new Map()
+  for (const record of survivors) {
+    for (const [field, action] of links(record)) {
+      if (action !== 'restrict') continue
+      const key = JSON.stringify([record.kind, field])
+      if (!blockers.has(key)) blockers.set(key, { entity: record.kind, field, ids: [] })
+      blockers.get(key).ids.push(record.id)
+    }
+  }
+  if (blockers.size) {
+    throw new RuntimeError('CONFLICT', 'Referenced record cannot be deleted',
+      { rule: 'restrict', entity: kind, id, blockedBy: [...blockers.values()] })
+  }
   const updated = []
-  const remaining = records.filter(record => !deleted.has(record.id)).map(original => {
+  const remaining = survivors.map(original => {
     const record = { ...original }
     let cleared = false
     for (const [field, action] of links(record)) {
-      if (action === 'restrict') throw new RuntimeError('CONFLICT', 'Referenced record cannot be deleted')
       if (action === 'clear') {
         record[field] = null
         cleared = true
@@ -137,8 +166,10 @@ export function migrate({ repository, types, business, steps }) {
   return migrated
 }
 
-function inputObject(value) {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw invalid('Expected an object')
+function inputObject(value, entity, field = null) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw invalid('Expected an object', { rule: 'invalidValue', entity, field, expected: 'object' })
+  }
   return value
 }
 
@@ -146,7 +177,7 @@ function validateInput(action) {
   try {
     return action()
   } catch (error) {
-    if (error instanceof TypeError) throw invalid(error.message)
+    if (error instanceof TypeError && error.details) throw invalid(error.message, error.details)
     throw error
   }
 }
@@ -163,7 +194,7 @@ export function start({ bus, core, deps: { repository, types, business, ownerOf 
       repository.replace([...index.values()])
     }
     bus.subscribe(names.create, async message => {
-      const values = inputObject(message.payload)
+      const values = inputObject(message.payload, entity)
       const record = { ...validateInput(() => newInstance(Type, values)) }
       update(repository.list(), record)
       await notify(names.created, record, message)
@@ -173,15 +204,15 @@ export function start({ bus, core, deps: { repository, types, business, ownerOf 
       const records = repository.list().filter(record => record.kind === entity)
       if (payload?.id === undefined) return records
       const record = records.find(record => record.id === payload.id)
-      if (!record) throw missing(payload.id)
+      if (!record) throw missing(entity, payload.id)
       return record
     })
     bus.subscribe(names.update, async message => {
-      const { id, changes } = inputObject(message.payload)
+      const { id, changes } = inputObject(message.payload, entity)
       const records = repository.list()
       const previous = records.find(record => record.id === id && record.kind === entity)
-      if (!previous) throw missing(id)
-      const fields = { ...fieldsOf(previous), ...inputObject(changes) }
+      if (!previous) throw missing(entity, id)
+      const fields = { ...fieldsOf(previous), ...inputObject(changes, entity, 'changes') }
       validateInput(() => Type.validate(fields))
       const record = { ...previous, ...fields, updatedAt: new Date().toISOString() }
       update(records, record, previous)
@@ -189,11 +220,11 @@ export function start({ bus, core, deps: { repository, types, business, ownerOf 
       return record
     })
     bus.subscribe(names.delete, async message => {
-      const { id } = inputObject(message.payload)
+      const { id } = inputObject(message.payload, entity)
       const records = repository.list()
       const record = records.find(item => item.id === id && item.kind === entity)
-      if (!record) throw missing(id)
-      const { deleted, remaining, updated } = recordsAfterDeletion(records, id, types, business)
+      if (!record) throw missing(entity, id)
+      const { deleted, remaining, updated } = recordsAfterDeletion(records, record, types, business)
       const before = byId(records)
       const after = byId(remaining)
       for (const item of updated) {

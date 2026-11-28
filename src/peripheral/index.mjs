@@ -83,6 +83,7 @@ function respondError(request, response, error) {
   response.end(JSON.stringify({
     code: status === 500 ? 'INTERNAL' : error.code,
     error: status === 500 ? 'Internal server error' : error.message,
+    ...(status !== 500 && error.details !== undefined ? { details: error.details } : {}),
   }))
 }
 
