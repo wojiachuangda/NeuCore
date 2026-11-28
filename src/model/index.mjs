@@ -244,6 +244,7 @@ export function buildSystemModel({ kind, mounts, business }, { messageType, crud
       }
     }
   }
+  collectWebRoutes(mountEntries, reject)
   if (errors.length) throw new AggregateError(errors, 'Invalid system model')
   return { root, modules, subsystems, owners, types, mounts: structuredClone(mountEntries) }
 }
@@ -252,4 +253,25 @@ export function mountTarget(entry) {
   if (entry?.module !== undefined) return { slot: entry.slot, module: entry.module }
   const [slot, module, ...extra] = typeof entry?.slot === 'string' ? entry.slot.split(':') : []
   return { slot, module: extra.length ? undefined : module }
+}
+
+export function webRouteKey(method, path) {
+  return method + ' ' + path
+}
+
+export function collectWebRoutes(mounts, reject = message => { throw new Error(message) }) {
+  const routes = new Map()
+  for (const entry of mounts) {
+    if (entry?.plug !== 'kind:web' || !Array.isArray(entry.deps?.routes)) continue
+    const { slot, module } = mountTarget(entry)
+    const owner = slot + ':' + module
+    for (const route of entry.deps.routes) {
+      if (typeof route?.method !== 'string' || typeof route?.path !== 'string') continue
+      const key = webRouteKey(route.method, route.path)
+      if (routes.has(key)) {
+        reject('mounts.json: duplicate HTTP route ' + key + ' in ' + routes.get(key) + ' and ' + owner)
+      } else routes.set(key, owner)
+    }
+  }
+  return routes
 }

@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Registry } from './src/type/index.mjs'
+import { collectWebRoutes, webRouteKey } from './src/model/index.mjs'
 import { createMessageType } from './src/message/messages.mjs'
 import { Socket } from './src/socket/index.mjs'
 import { Archive, MemoryStore } from './src/storage/index.mjs'
@@ -37,7 +38,7 @@ export async function start({
   const socket = new Socket()
   const journal = new Journal({ archive, classify })
   const outlet = new Outlet(classify)
-  let gateway
+  const gateways = new Map()
   let activate
   const ready = new Promise(resolve => { activate = resolve })
   await socket.mount(source, {
@@ -47,19 +48,21 @@ export async function start({
       if (attempt > 1) url.searchParams.set('neucore-attempt', randomUUID())
       return import(url)
     },
-    dependencies(entry, _slot, { ownerOf, assertPublish, types }) {
+    dependencies(entry, slot, { ownerOf, assertPublish, types }) {
       const params = structuredClone(entry.deps ?? {})
       if (entry.plug === 'base:crud') {
         return { ...params, repository, types, ownerOf, assertPublish, business: structuredClone(source.business) }
       }
       if (entry.plug === 'base:clock') return { ...params, ready, assertPublish }
       if (entry.plug === 'kind:web') {
+        const owner = slot.id + ':' + slot.module
         return { ...params, attach(value) {
-          if (gateway) throw new Error('Gateway already attached')
-          gateway = value
+          if (gateways.has(owner)) throw new Error('Gateway already attached: ' + owner)
+          gateways.set(owner, value)
           return () => {
-            gateway = undefined
-            outlet.close()
+            if (gateways.get(owner) !== value) return
+            gateways.delete(owner)
+            if (!gateways.size) outlet.close()
           }
         } }
       }
@@ -73,13 +76,34 @@ export async function start({
       }
     },
   })
+  const routes = collectWebRoutes(source.mounts)
   const server = source.mounts.some(entry => entry.plug === 'kind:web') ? createServer((request, response) => {
+    if (!gateways.size) {
+      response.writeHead(503).end()
+      return
+    }
+    let path
+    try {
+      path = new URL(request.url, 'http://localhost').pathname
+    } catch {
+      response.writeHead(400).end()
+      return
+    }
+    if (request.method === 'GET' && path === '/events') {
+      outlet.connect(response)
+      return
+    }
+    const owner = routes.get(webRouteKey(request.method, path))
+    if (owner === undefined) {
+      response.writeHead(404).end()
+      return
+    }
+    const gateway = gateways.get(owner)
     if (!gateway) {
       response.writeHead(503).end()
       return
     }
-    if (request.method === 'GET' && request.url === '/events') outlet.connect(response)
-    else gateway.handle(request, response).catch(() => {
+    gateway.handle(request, response).catch(() => {
       if (!response.headersSent) response.writeHead(500)
       response.end()
     })

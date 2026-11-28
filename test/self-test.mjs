@@ -418,6 +418,29 @@ try {
   )
   web.deps.maxBodyBytes = 1024
   web.deps.routes.push({ method: 'POST', path: '/denied', name: 'work.other.delete.requested' })
+  for (const [id, maxBodyBytes] of [['doc', 64], ['project', 1024]]) {
+    httpSource.kind.subsystems.push({
+      id, modules: [{ id: 'web', kind: 'kind:web', crudSends: { task: ['query', 'create'] } }],
+    })
+    httpSource.mounts.push({
+      slot: id, module: 'web', plug: 'kind:web', file: web.file,
+      deps: { maxBodyBytes, routes: [
+        { method: 'GET', path: '/' + id + '/tasks', name: names.query },
+        { method: 'POST', path: '/' + id + '/tasks', name: names.create },
+      ] },
+    })
+  }
+  const docMount = httpSource.mounts.find(entry => entry.slot === 'doc')
+  docMount.deps.routes.push({ method: 'POST', path: '/doc/denied', name: names.delete })
+  const conflicting = structuredClone(httpSource)
+  for (const owner of ['doc', 'project']) {
+    conflicting.mounts.find(entry => entry.slot === owner).deps.routes.push({
+      method: 'POST', path: '/x', name: names.create,
+    })
+  }
+  assert.throws(() => validateSource(conflicting), hasErrors([
+    'mounts.json: duplicate HTTP route POST /x in doc:web and project:web',
+  ]))
   class TestRepository extends MemoryStore {
     fail = false
     list() {
@@ -549,6 +572,37 @@ try {
     const restoredEvent = JSON.parse(restoredFrame.trim().slice(6))
     assert.equal(restoredEvent.name, names.created)
     assert.equal(restoredEvent.payload.id, restoredTask.id)
+    const docUrl = new URL('/doc/tasks', url)
+    const projectUrl = new URL('/project/tasks', url)
+    assert.equal((await fetch(docUrl)).status, 200)
+    assert.equal((await fetch(projectUrl)).status, 200)
+    assert.ok(runtime.journal.recent.some(message => message.name === names.query && message.sender === 'doc:web'))
+    assert.ok(runtime.journal.recent.some(message => message.name === names.query && message.sender === 'project:web'))
+
+    const docDenied = await fetch(new URL('/doc/denied', url), { method: 'POST', body: '{}' })
+    assert.equal(docDenied.status, 403)
+    assert.equal((await docDenied.json()).code, 'FORBIDDEN')
+    const docAttendance = () => runtime.attendance.find(entry => entry.slot === 'doc' && entry.module === 'web')
+    assert.ok(docAttendance().rejections.some(item => item.name === names.delete))
+    assert.ok(runtime.journal.recent.some(message =>
+      message.name === 'runtime.socket.rejected' && message.sender === 'doc:web'))
+
+    const rejectedFrame = new TextDecoder().decode((await eventReader.read()).value)
+    assert.equal(JSON.parse(rejectedFrame.trim().slice(6)).sender, 'doc:web')
+    const body = JSON.stringify({ name: 'project payload ' + 'x'.repeat(80) })
+    assert.equal((await fetch(docUrl, { method: 'POST', body })).status, 413)
+    await runtime.socket.unmount('doc', 'web')
+    assert.equal((await fetch(docUrl)).status, 503)
+    assert.equal((await fetch(url)).status, 200)
+    assert.equal((await fetch(projectUrl)).status, 200)
+    const other = await fetch(projectUrl, { method: 'POST', body })
+    assert.equal(other.status, 200)
+    const projectTask = await other.json()
+    const sharedFrame = new TextDecoder().decode((await eventReader.read()).value)
+    assert.equal(JSON.parse(sharedFrame.trim().slice(6)).payload.id, projectTask.id)
+    assert.equal((await runtime.socket.remount('doc', 'web')).state, 'running')
+    assert.equal((await fetch(docUrl)).status, 200)
+    assert.ok(docAttendance().rejections.some(item => item.name === names.delete))
     await runtime.socket.unmount('work', 'web')
     assert.equal((await fetch(url)).status, 503)
     assert.equal((await runtime.socket.remount('work', 'web')).state, 'running')

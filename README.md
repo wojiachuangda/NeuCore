@@ -25,10 +25,29 @@ NeuCore 是以真源限制消息权限的 Node.js ESM 类库骨架。项目只�
 
 - **值类型（零件）**在 `kind.json` 的 `values` 中按名称声明字段，实体字段以 `{ "type": "value", "kind": "estimate" }` 引用。零件随实体存储，没有独立编号或时间。校验会递归检查必填项、字段类型和未知字段。零件可嵌套其他零件，禁止循环定义和嵌套的实体引用。默认值设在包含零件的实体字段上，更新时提供整个零件。库调用使用 `defineKinds(kinds, registry, values)`。
 - **卸载插头**使用 `await runtime.socket.unmount(slot, module)`，例如 `unmount('work', 'clock')`。插座撤销订阅和受限总线权限，随后调用可选的清理函数。插头可从 `start(ctx)` 返回该函数。已进入处理函数的工作由插头自行结束。考勤牌通过 `runtime.attendance` 读取当前状态。
-- **重新插上**使用 `await runtime.socket.remount(slot, module)`。只接受 `stopped` 或 `failed`，对 `running`、`starting`、`stopping` 直接报错。它复用初次装配的模型和清单条目，重新加载插头入口文件、解析依赖并执行 `start(ctx)`。入口文件的静态依赖仍受 Node.js ESM 缓存管理。考勤牌保留拒绝记录，并在 `attempts` 累计装配次数。旧总线持续拒绝动作。网页插头脱离时 HTTP 返回 503，重新插上后恢复。初次装配失败也可恢复，已断开的事件流客户端需重新连接。
+- **重新插上**使用 `await runtime.socket.remount(slot, module)`。只接受 `stopped` 或 `failed`，对 `running`、`starting`、`stopping` 直接报错。它复用初次装配的模型和清单条目，重新加载插头入口文件、解析依赖并执行 `start(ctx)`。入口文件的静态依赖仍受 Node.js ESM 缓存管理。考勤牌保留拒绝记录，并在 `attempts` 累计装配次数。旧总线持续拒绝动作。网页插头脱离时，其路由返回 503，重新插上后恢复。初次装配失败也可恢复，已断开的事件流客户端需重新连接。
 - **时钟**使用 `base:clock` 插头。模块在 `publishes` 声明事件，每条 `deps.schedules` 计划指定 `name`、可选 `payload`，以及绝对时间 `at` 或相对延时 `afterMs`。可用正整数 `everyMs` 设置重复间隔，正整数 `times` 限制本次装配最多发几次。没有 `everyMs` 时最多发一次。重复发送按计划时间推进，错过的周期合并为一次，每次使用新信封。卸载取消计划，重插后相对延时和次数从头算。已过期的绝对单次计划跳过，已过期的绝对重复计划从下一个整周期开始。
 
 - 布尔字段使用 `{ "type": "boolean" }`，接受 JSON 的 `true` 和 `false`，可用 `"default": false` 设置默认值。
+
+## 多个网页入口
+
+在 `kind.json` 中为各子系统声明自己的 `kind:web` 模块和收发权限，在 `mounts.json` 分别装配。例如，文档和项目模块可分别使用以下清单条目。示例中的消息仍须由各自模块的 `sends` 声明。
+
+```json
+[
+  {
+    "slot": "doc", "module": "web", "plug": "kind:web", "file": "./src/peripheral/index.mjs",
+    "deps": { "maxBodyBytes": 8192, "routes": [{ "method": "GET", "path": "/docs", "name": "doc.document.query" }] }
+  },
+  {
+    "slot": "project", "module": "web", "plug": "kind:web", "file": "./src/peripheral/index.mjs",
+    "deps": { "routes": [{ "method": "GET", "path": "/projects", "name": "project.project.query" }] }
+  }
+]
+```
+
+所有入口共用一个 HTTP 服务。方法和路径的组合必须唯一，冲突时 `npm run check` 会列出两个模块。每条路由使用所属模块的署名、权限和正文上限。卸载某个模块时，它的路由返回 503，重插后恢复。全局 `GET /events` 由服务统一处理，只要还有一个网页入口在运行，已有事件流就会继续接收事件。
 
 ## 真源键名单
 
