@@ -149,6 +149,7 @@ export function compileKinds(definitions, values = {}) {
       const validate = fieldValidator(checks, id)
       class Kind extends Base {
         static kind = id
+        static description = definition.description
         static get fields() { return structuredClone(fields) }
         static validate(values) { validate(values) }
       }

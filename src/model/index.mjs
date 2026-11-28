@@ -1,4 +1,5 @@
 import { compileKinds } from '../type/index.mjs'
+import { validateSourceKeys } from './source-keys.mjs'
 
 export class SystemEntity {
   constructor(data) { Object.assign(this, data) }
@@ -11,13 +12,14 @@ export class Capability extends SystemEntity {}
 export function buildSystemModel({ kind, mounts, business }, { messageType, crudMessages, types }) {
   const errors = []
   const reject = message => errors.push(new Error(message))
+  const { invalidKinds, invalidMounts } = validateSourceKeys({ kind, mounts, business }, reject)
   const array = (value, label) => {
     if (Array.isArray(value)) return value
     reject(label + ' must be an array')
     return []
   }
   const identifier = value => typeof value === 'string' && /^[a-z][a-z0-9_-]*$/.test(value)
-  const root = new SystemRoot({ id: kind?.id, subsystems: [] })
+  const root = new SystemRoot({ id: kind?.id, description: kind?.description, subsystems: [] })
   if (!identifier(root.id)) reject('Invalid system id')
   const entities = new Set()
   for (const entity of array(kind?.kinds, 'kinds')) {
@@ -41,7 +43,7 @@ export function buildSystemModel({ kind, mounts, business }, { messageType, crud
     }
     const layer = definition.layer ?? 3
     if (!Number.isSafeInteger(layer) || layer < 1) reject('Invalid subsystem layer: ' + id)
-    const subsystem = new SubSystem({ id, layer, modules: [] })
+    const subsystem = new SubSystem({ id, layer, description: definition.description, modules: [] })
     subsystems.set(id, subsystem)
     root.subsystems.push(subsystem)
     for (const entry of array(definition.modules, id + '.modules')) {
@@ -50,7 +52,9 @@ export function buildSystemModel({ kind, mounts, business }, { messageType, crud
         reject('Invalid or duplicate module: ' + key)
         continue
       }
-      const module = new Module({ id: entry.id, subsystem: id, kind: entry.kind, entities: [], capabilities: [] })
+      const module = new Module({
+        id: entry.id, subsystem: id, kind: entry.kind, description: entry.description, entities: [], capabilities: [],
+      })
       modules.set(key, module)
       subsystem.modules.push(module)
       for (const entity of array(entry.entities ?? [], key + '.entities')) {
@@ -106,11 +110,15 @@ export function buildSystemModel({ kind, mounts, business }, { messageType, crud
     }
   }
   const mounted = new Set()
-  for (const entry of array(mounts, 'mounts')) {
+  const mountEntries = array(mounts, 'mounts')
+  for (const [index, entry] of mountEntries.entries()) {
     const { slot, module } = mountTarget(entry)
     const key = slot + ':' + module
-    if (!(subsystems.get(slot)?.layer >= 3) || !modules.has(key) || mounted.has(key)) reject('Invalid or duplicate mount: ' + key)
-    mounted.add(key)
+    const unresolved = invalidMounts.has(index) && (slot === undefined || module === undefined)
+    if (!unresolved) {
+      if (!(subsystems.get(slot)?.layer >= 3) || !modules.has(key) || mounted.has(key)) reject('Invalid or duplicate mount: ' + key)
+      mounted.add(key)
+    }
     if (entry?.plug === 'base:crud' && modules.has(key)) {
       const module = modules.get(key)
       for (const entity of module.entities) {
@@ -124,7 +132,7 @@ export function buildSystemModel({ kind, mounts, business }, { messageType, crud
         } catch (error) { reject(error.message) }
       }
     }
-    if (entry?.plug === 'kind:web' && modules.get(key)?.kind !== 'kind:web') reject('Invalid web slot: ' + key)
+    if (!unresolved && entry?.plug === 'kind:web' && modules.get(key)?.kind !== 'kind:web') reject('Invalid web slot: ' + key)
     if (typeof entry?.plug !== 'string' || typeof entry?.file !== 'string' || !entry.file.endsWith('.mjs')) {
       reject('Mount requires plug and .mjs file: ' + key)
     }
@@ -145,13 +153,20 @@ export function buildSystemModel({ kind, mounts, business }, { messageType, crud
       if (!Array.isArray(pair) || pair.length !== 2) reject('Expected pair: ' + entity + '.exclusive')
       else fields(pair, entity + '.exclusive')
     }
-    const entityFields = types?.get(entity)?.fields ?? {}
-    if (rules.parent !== undefined && entityFields[rules.parent]?.type !== 'ref') {
+    const entityFields = invalidKinds.has(entity) ? undefined : types?.get(entity)?.fields
+    if (entityFields && rules.parent !== undefined && entityFields[rules.parent]?.type !== 'ref') {
       reject('Parent field must be a ref: ' + entity)
     }
-    for (const [field, action] of Object.entries(rules.references ?? {})) {
-      if (entityFields[field]?.type !== 'ref' || !['clear', 'cascade', 'restrict'].includes(action)) {
-        reject('Invalid reference rule: ' + entity + '.' + field)
+    const referencePath = 'business.json [' + entity + '].references'
+    if (rules.references !== undefined && !object(rules.references)) {
+      reject(referencePath + ': expected an object')
+    } else {
+      for (const [field, action] of Object.entries(rules.references ?? {})) {
+        if (entityFields && (!Object.hasOwn(entityFields, field) || entityFields[field].type !== 'ref')) {
+          reject(referencePath + ': unknown key ' + JSON.stringify(field) + ' (expected a ref field)')
+        } else if (!['clear', 'cascade', 'restrict'].includes(action)) {
+          reject(referencePath + '[' + field + ']: invalid reference action')
+        }
       }
     }
     for (const [state, rule] of Object.entries(rules.states ?? {})) {
@@ -175,7 +190,7 @@ export function buildSystemModel({ kind, mounts, business }, { messageType, crud
     }
   }
   if (errors.length) throw new AggregateError(errors, 'Invalid system model')
-  return { root, modules, subsystems, owners, types }
+  return { root, modules, subsystems, owners, types, mounts: structuredClone(mountEntries) }
 }
 
 export function mountTarget(entry) {

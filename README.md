@@ -28,3 +28,33 @@ NeuCore 是以真源限制消息权限的 Node.js ESM 类库骨架。项目只�
 - **时钟**使用 `base:clock` 插头。模块在 `publishes` 声明事件，每条 `deps.schedules` 计划指定 `name`、可选 `payload`，以及绝对时间 `at` 或相对延时 `afterMs`。可用正整数 `everyMs` 设置重复间隔，正整数 `times` 限制本次装配最多发几次。没有 `everyMs` 时最多发一次。重复发送按计划时间推进，错过的周期合并为一次，每次使用新信封。卸载取消计划，重插后相对延时和次数从头算。已过期的绝对单次计划跳过，已过期的绝对重复计划从下一个整周期开始。
 
 - 布尔字段使用 `{ "type": "boolean" }`，接受 JSON 的 `true` 和 `false`，可用 `"default": false` 设置默认值。
+
+## 真源键名单
+
+`npm run check` 和启动都检查真源的未知键，一次列出所有发现的问题，定位到文件和对象。允许的 `description` 须为字符串，并作为元数据保存在模型根、子系统、模块、装配条目及类型定义中。自定义插头的 `deps`、字段默认值和时钟事件载荷由各自的契约解释，未知键检查只检查外层声明。
+
+| 文件与对象 | 允许的键 |
+| --- | --- |
+| `kind.json` 根 | `id`、`kinds`、`values`、`subsystems`、`eventVerbs`、`description` |
+| `kinds[]` 类别 | `id`、`extends`、`fields`、`description` |
+| 类别或值类型的 `fields` | 字典，键为栏位名 |
+| 栏位定义 | `type`、`required`、`default`、`values`、`kind`、`to`、`description` |
+| `values` | 字典，键为值类型名 |
+| 值类型定义 | `fields` |
+| `subsystems[]` 子系统 | `id`、`layer`、`modules`、`description` |
+| `modules[]` 模块 | `id`、`kind`、`entities`、`crud`、`crudSends`、`handles`、`publishes`、`subscribes`、`sends`、`description` |
+| `crudSends` | 字典，键为已登记所有权的实体类型名 |
+| `business.json` 根 | 字典，键为已登记所有权的实体类型名 |
+| 实体业务规则 | `unique`、`states`、`exclusive`、`parent`、`lifecycle`、`references` |
+| `states` | 字典，键为状态名 |
+| 单个状态规则 | `required`、`readOnly` |
+| `lifecycle` | `field`、`initial`、`transitions` |
+| `transitions` | 字典，键为迁出状态名 |
+| `references` | 字典，键为实体的 `ref` 栏位名，值为 `clear`、`cascade` 或 `restrict` |
+| `mounts.json` 装配条目 | `slot`、`module`、`plug`、`file`、`deps`、`description` |
+| `base:clock` 的 `deps` | `schedules` |
+| 时钟计划 | `name`、`payload`、`at`、`afterMs`、`everyMs`、`times` |
+| `kind:web` 的 `deps` | `routes`、`maxBodyBytes` |
+| 网关路由 | `method`、`path`、`name`、`subsystem`、`entity`、`operation` |
+| `base:crud` 的 `deps` | 可省略或传空对象，运行参数由宿主注入 |
+| 自定义插头的 `deps` | 由该插头定义 |

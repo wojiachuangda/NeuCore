@@ -70,7 +70,7 @@ export class Socket {
     const model = validateSource(source, types)
     const { modules, subsystems, owners, messageType } = model
     for (const Type of model.types.values()) registry?.register(Type)
-    const entries = structuredClone(source.mounts)
+    const entries = model.mounts
     this.#bus = new Bus(messageType)
     this.#started = true
     for (const name of new Set([rejected, ...Array.from(modules.values()).flatMap(module =>

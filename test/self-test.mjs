@@ -57,6 +57,87 @@ try {
   const model = buildSystemModel(source, { crudMessages, messageType })
   assert.equal(model.types.get('task').fields.parent.type, 'ref')
 
+  const task = config => config.kind.kinds.find(kind => kind.id === 'task')
+  const workSystem = config => config.kind.subsystems.find(system => system.id === 'work')
+  const taskModule = config => workSystem(config).modules.find(module => module.id === 'tasks')
+  const rename = (object, key, typo) => {
+    object[typo] = object[key]
+    delete object[key]
+  }
+  const typos = [
+    ['kind.json subsystems[work].modules[tasks]', 'handels', config => { taskModule(config).handels = [] }],
+    ['kind.json kinds[task].fields[name]', 'requird', config => rename(task(config).fields.name, 'required', 'requird')],
+    ['kind.json kinds[task]', 'feilds', config => rename(task(config), 'fields', 'feilds')],
+    ['kind.json', 'descripton', config => { config.kind.descripton = 'typo' }],
+    ['business.json [task]', 'uniqe', config => rename(config.business.task, 'unique', 'uniqe')],
+    ['business.json [task].states[done]', 'requird', config => rename(config.business.task.states.done, 'required', 'requird')],
+    ['mounts.json [0]', 'modlue', config => rename(config.mounts[0], 'module', 'modlue')],
+  ]
+  const unknown = (path, key) => path + ': unknown key ' + JSON.stringify(key)
+  const hasErrors = expected => error => {
+    assert.deepEqual(error.errors.map(item => item.message), expected)
+    return true
+  }
+  const combined = structuredClone(source)
+  for (const [path, key, mutate] of typos) {
+    const config = structuredClone(source)
+    mutate(config)
+    assert.throws(() => validateSource(config), hasErrors([unknown(path, key)]))
+    // Keep both misspellings reachable in the combined case by using a second entity.
+    if (key === 'feilds') combined.kind.kinds.push({ id: 'memo', feilds: {} })
+    else mutate(combined)
+  }
+  await assert.rejects(start({ source: combined }), error => {
+    const expected = typos.map(([path, key]) => unknown(key === 'feilds' ? 'kind.json kinds[memo]' : path, key))
+    assert.deepEqual(error.errors.map(item => item.message).sort(), expected.sort())
+    return true
+  })
+
+  const nested = structuredClone(source)
+  workSystem(nested).statsu = 'typo'
+  nested.kind.values.estimate.unit = 'extra'
+  nested.business.task.lifecycle.inital = ['open']
+  nested.business.task.references.parnt = 'clear'
+  const clockMount = nested.mounts.findIndex(entry => entry.plug === 'base:clock')
+  nested.mounts[clockMount].deps.schedules[0].everyMS = 50
+  assert.throws(() => validateSource(nested), hasErrors([
+    unknown('kind.json values[estimate]', 'unit'),
+    unknown('kind.json subsystems[work]', 'statsu'),
+    unknown('business.json [task].lifecycle', 'inital'),
+    unknown('mounts.json [' + clockMount + '].deps.schedules[0]', 'everyMS'),
+    unknown('business.json [task].references', 'parnt') + ' (expected a ref field)',
+  ]))
+
+  const described = structuredClone(source)
+  described.kind.description = 'root'
+  workSystem(described).description = 'subsystem'
+  taskModule(described).description = 'module'
+  task(described).description = 'kind'
+  task(described).fields.name.description = 'field'
+  described.mounts[0].description = 'mount'
+  const documented = validateSource(described)
+  assert.equal(documented.root.description, 'root')
+  assert.equal(documented.subsystems.get('work').description, 'subsystem')
+  assert.equal(documented.modules.get('work:tasks').description, 'module')
+  assert.equal(documented.types.get('task').description, 'kind')
+  assert.equal(documented.types.get('task').fields.name.description, 'field')
+  assert.equal(documented.mounts[0].description, 'mount')
+  described.kind.description = false
+  assert.throws(() => validateSource(described), hasErrors(['kind.json.description: expected a string']))
+
+  const custom = structuredClone(source)
+  custom.mounts = [{
+    slot: 'work', module: 'tasks', file: './greeting.mjs', plug: 'example:greeting',
+    deps: { greeting: 'hi', custom: { extra: true } },
+  }]
+  const customSocket = new Socket()
+  let received
+  await customSocket.mount(custom, {
+    load: async () => ({ plug: 'example:greeting', start({ deps }) { received = deps } }),
+  })
+  assert.deepEqual(received, custom.mounts[0].deps)
+  assert.equal(customSocket.attendance[0].state, 'running')
+
   const malformedSource = structuredClone(source)
   const badTask = malformedSource.kind.kinds.find(kind => kind.id === 'task')
   badTask.fields.active = { type: 'bool' }
