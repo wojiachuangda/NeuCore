@@ -14,10 +14,14 @@ const fieldsOf = ({ id, kind, createdAt, updatedAt, ...fields }) => fields
 function validate(types, business, record, previous, records) {
   const rules = business[record.kind] ?? {}
   const { unique = [], states = {}, exclusive = [], lifecycle } = rules
-  for (const field of unique) {
-    if (present(record[field]) && [...records.values()].some(other =>
-      other.id !== record.id && other.kind === record.kind && other[field] === record[field])) {
-      throw new RuntimeError('CONFLICT', 'Duplicate value: ' + field)
+  for (const rule of unique) {
+    const fields = Array.isArray(rule) ? rule : [rule]
+    if (!fields.every(field => present(record[field]))) continue
+    for (const other of records.values()) {
+      if (other.id !== record.id && other.kind === record.kind &&
+          fields.every(field => other[field] === record[field])) {
+        throw new RuntimeError('CONFLICT', 'Duplicate value: ' + fields.join(' + '))
+      }
     }
   }
   const state = lifecycle?.field ?? 'status'

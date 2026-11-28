@@ -13,6 +13,7 @@ NeuCore 是以真源限制消息权限的 Node.js ESM 类库骨架。项目只�
 - `kind.json` 以 `kinds` 定义实体，按 `subsystems[].modules[]` 定义权限。模块的 `entities` 声明实体所有权。`crud: true` 为所拥有实体启用七个通用消息的处理或发布权限。`crudSends` 按实体和操作声明出站权限。普通消息仍直接声明在 `handles`、`publishes`、`subscribes`、`sends`，出站查询也使用 `sends`。
 - `mounts.json` 按数组顺序装配，每个条目指定 `slot`（子系统 ID）、`module`（模块 ID）、`plug`、`file` 和可选 `deps`。子系统的 `layer` 必须至少为 3 才可装配。省略时按第 3 层处理，旧版 `子系统:模块` 写法仍可读取。考勤牌分列插槽和模块，信封发送者仍保留模块标识。装配失败记入考勤牌，已登记的订阅会撤销，其余条目继续装配。
 - `business.json` 按实体配置 `unique`、`states`、`exclusive`、`parent`、`lifecycle` 和 `references`。关联策略为 `clear`、`cascade` 和 `restrict`，未配置删除策略的引用默认阻止删除。所有 `ref` 均须指向现有记录。可加 `"to": "task"` 限定目标的实体种类，须精确匹配。`parent` 链禁止成环。删除提交后，主记录和级联删除记录各发 `deleted`，被清空引用的记录各发 `updated`。跨模块关联须在执行删除的模块中声明对应事件的 `publishes` 权限，运行时会在提交前核对。
+- `unique` 可混写单栏和组合，例如 `"unique": ["name", ["tenantId", "folderId"]]`。组合至少有两个不同的栏位。任何一栏未填、为 `null` 或为空字符串时，该记录跳过这组查重。新增或更新撞上已有组合时返回 `409 CONFLICT`。
 - 默认仓库为内存。服务模式的事件归档在 `.neucore/archive/`，按 UTC 日期分文件。自定义启动可传入 `FileStore` 和 `Archive`。FileStore 在单进程内通过切换记录目录提交，同一目录只支持一个写入进程。未变记录复用文件内容，提交后清理旧记录目录，迁移备份继续保留。可调用 `FileStore.prune()` 清理历史目录或重试清理。
 - 改版由宿主显式调用 `Runtime.Crud.migrate({ repository, types, business, steps })`。迁移计划按顺序使用 `rename`、`add`、`remove`、`replace`，并用目标版本的类型检查结果。整个批次验证成功后提交。
 - 查询上下文禁止经同一总线发出请求、事件或登记处理者，内置查询仅使用仓库读取。装配使用受信任的本地 ESM 插头，权限边界作用于框架提供的能力。

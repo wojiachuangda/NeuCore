@@ -161,7 +161,25 @@ export function buildSystemModel({ kind, mounts, business }, { messageType, crud
     const fields = (value, label) => {
       for (const field of array(value, label)) fieldExists(field, label)
     }
-    if (rules.unique !== undefined) fields(rules.unique, path + '.unique')
+    const uniquePath = path + '.unique'
+    if (rules.unique !== undefined) {
+      for (const [index, rule] of array(rules.unique, uniquePath).entries()) {
+        if (!Array.isArray(rule)) {
+          fieldExists(rule, uniquePath)
+          continue
+        }
+        const label = uniquePath + '[' + index + ']'
+        if (rule.length < 2) reject(label + ': expected at least two fields')
+        const seen = new Set()
+        for (const field of rule) {
+          fieldExists(field, label)
+          if (typeof field === 'string' && seen.has(field)) {
+            reject(label + ': duplicate field ' + JSON.stringify(field))
+          }
+          seen.add(field)
+        }
+      }
+    }
     for (const [index, pair] of array(rules.exclusive ?? [], path + '.exclusive').entries()) {
       const label = path + '.exclusive[' + index + ']'
       if (!Array.isArray(pair) || pair.length !== 2) reject('Expected pair: ' + label)

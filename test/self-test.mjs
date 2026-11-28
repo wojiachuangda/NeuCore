@@ -124,6 +124,16 @@ try {
     mutate(config.business.task)
     assert.throws(() => validateSource(config), hasErrors(['business.json [task]' + diagnostic]))
   }
+  const uniquePath = 'business.json [task].unique[0]'
+  for (const [group, diagnostic] of [
+    [['name', 'typo'], ': unknown field "typo"'],
+    [['name'], ': expected at least two fields'],
+    [['name', 'name'], ': duplicate field "name"'],
+  ]) {
+    const config = structuredClone(source)
+    config.business.task.unique = [group]
+    assert.throws(() => validateSource(config), hasErrors([uniquePath + diagnostic]))
+  }
   const invalidRules = structuredClone(source)
   const combinedCases = businessCases.filter(([, diagnostic]) => !diagnostic.startsWith('.lifecycle.field'))
   for (const [mutate] of combinedCases) mutate(invalidRules.business.task)
@@ -383,6 +393,9 @@ try {
 
   const directory = join(scratch, 'archive')
   const httpSource = structuredClone(source)
+  task(httpSource).fields.tenantId = { type: 'string' }
+  task(httpSource).fields.folderId = { type: 'string' }
+  httpSource.business.task.unique.push(['tenantId', 'folderId'])
   const linkNames = crudMessages({ subsystem: 'related', entity: 'link' })
   httpSource.kind.kinds.push({
     id: 'link', fields: {
@@ -514,6 +527,21 @@ try {
       const emitted = runtime.journal.recent.filter(event => event.name === names.created && event.payload.id === task.id)
       assert.equal(emitted.length, 1)
     }
+    const firstPair = { tenantId: 'tenant-a', folderId: 'folder-a' }
+    await http('POST', { name: 'first pair', ...firstPair })
+    const duplicate = { code: 'CONFLICT', error: 'Duplicate value: tenantId + folderId' }
+    assert.deepEqual(await http('POST', { name: 'duplicate pair', ...firstPair }, 409), duplicate)
+    const otherFolder = await http('POST', { name: 'other folder', ...firstPair, folderId: 'folder-b' })
+    await http('POST', { name: 'other tenant', ...firstPair, tenantId: 'tenant-b' })
+    assert.deepEqual(await http('PATCH', { id: otherFolder.id, changes: firstPair }, 409), duplicate)
+    assert.equal((await http('GET')).find(task => task.id === otherFolder.id).folderId, 'folder-b')
+    assert.deepEqual(await http('POST', {
+      name: 'first pair', tenantId: 'tenant-c', folderId: 'folder-c',
+    }, 409), { code: 'CONFLICT', error: 'Duplicate value: name' })
+    for (const [index, folderId] of [undefined, null, ''].entries()) {
+      await http('POST', { name: 'partial pair ' + index, tenantId: 'tenant-a', folderId })
+    }
+
     const restoredStream = await fetch(new URL('/events', url), { signal: AbortSignal.timeout(5000) })
     eventReader = restoredStream.body.getReader()
     const restoredTask = await http('POST', { name: 'stream after remount' })
