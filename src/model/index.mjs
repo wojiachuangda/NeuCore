@@ -139,25 +139,38 @@ export function buildSystemModel({ kind, mounts, business }, { messageType, crud
   }
   if (!business || typeof business !== 'object' || Array.isArray(business)) reject('business must be an object')
   const object = value => value !== null && typeof value === 'object' && !Array.isArray(value)
-  const fields = (value, label) => {
-    for (const field of array(value, label)) if (typeof field !== 'string' || !field) reject('Invalid field: ' + label)
-  }
   for (const [entity, rules] of Object.entries(business ?? {})) {
     if (!owners.has(entity)) reject('Business entity has no owner: ' + entity)
+    const path = 'business.json [' + entity + ']'
     if (!object(rules)) {
-      reject('Invalid business rules: ' + entity)
+      reject('Invalid business rules: ' + path)
       continue
     }
-    if (rules.unique !== undefined) fields(rules.unique, entity + '.unique')
-    for (const pair of array(rules.exclusive ?? [], entity + '.exclusive')) {
-      if (!Array.isArray(pair) || pair.length !== 2) reject('Expected pair: ' + entity + '.exclusive')
-      else fields(pair, entity + '.exclusive')
-    }
     const entityFields = invalidKinds.has(entity) ? undefined : types?.get(entity)?.fields
+    const fieldExists = (field, label) => {
+      if (typeof field !== 'string' || !field) {
+        reject(label + ': expected a field name')
+        return false
+      }
+      if (entityFields && !Object.hasOwn(entityFields, field)) {
+        reject(label + ': unknown field ' + JSON.stringify(field))
+        return false
+      }
+      return true
+    }
+    const fields = (value, label) => {
+      for (const field of array(value, label)) fieldExists(field, label)
+    }
+    if (rules.unique !== undefined) fields(rules.unique, path + '.unique')
+    for (const [index, pair] of array(rules.exclusive ?? [], path + '.exclusive').entries()) {
+      const label = path + '.exclusive[' + index + ']'
+      if (!Array.isArray(pair) || pair.length !== 2) reject('Expected pair: ' + label)
+      if (Array.isArray(pair)) fields(pair, label)
+    }
     if (entityFields && rules.parent !== undefined && entityFields[rules.parent]?.type !== 'ref') {
       reject('Parent field must be a ref: ' + entity)
     }
-    const referencePath = 'business.json [' + entity + '].references'
+    const referencePath = path + '.references'
     if (rules.references !== undefined && !object(rules.references)) {
       reject(referencePath + ': expected an object')
     } else {
@@ -169,22 +182,46 @@ export function buildSystemModel({ kind, mounts, business }, { messageType, crud
         }
       }
     }
+    const lifecycle = rules.lifecycle
+    const lifecyclePath = path + '.lifecycle'
+    let enumValues
+    if (lifecycle !== undefined) {
+      if (!object(lifecycle)) reject(lifecyclePath + ': expected an object')
+      else if (fieldExists(lifecycle.field, lifecyclePath + '.field') &&
+          entityFields?.[lifecycle.field]?.type === 'enum') {
+        const values = entityFields[lifecycle.field].values
+        if (Array.isArray(values)) enumValues = values
+      }
+    }
+    // Object keys in JSON are strings even when the enum uses numbers or booleans.
+    const enumKeys = enumValues && new Set(enumValues.filter(value => value === null || typeof value !== 'object').map(String))
+    const enumKey = (value, label) => {
+      if (enumKeys && !enumKeys.has(value)) reject(label + ': unknown enum value ' + JSON.stringify(value))
+    }
+    const enumList = (value, label) => {
+      for (const item of array(value, label)) {
+        if (enumValues && !enumValues.includes(item)) {
+          reject(label + ': unknown enum value ' + JSON.stringify(item))
+        }
+      }
+    }
     for (const [state, rule] of Object.entries(rules.states ?? {})) {
-      const label = entity + '.states.' + state
+      const label = path + '.states[' + state + ']'
+      enumKey(state, label)
       if (!object(rule)) reject('Invalid state rule: ' + label)
       else {
         fields(rule.required ?? [], label + '.required')
         fields(rule.readOnly ?? [], label + '.readOnly')
       }
     }
-    if (rules.lifecycle !== undefined) {
-      const lifecycle = rules.lifecycle
-      if (!object(lifecycle) || !identifier(lifecycle.field) || !object(lifecycle.transitions)) {
-        reject('Invalid lifecycle: ' + entity)
-      } else {
-        array(lifecycle.initial, entity + '.lifecycle.initial')
+    if (object(lifecycle)) {
+      enumList(lifecycle.initial, lifecyclePath + '.initial')
+      if (!object(lifecycle.transitions)) reject(lifecyclePath + '.transitions: expected an object')
+      else {
         for (const [state, targets] of Object.entries(lifecycle.transitions)) {
-          array(targets, entity + '.lifecycle.transitions.' + state)
+          const label = lifecyclePath + '.transitions[' + state + ']'
+          enumKey(state, label)
+          enumList(targets, label)
         }
       }
     }

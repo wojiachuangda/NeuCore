@@ -108,6 +108,40 @@ try {
     unknown('business.json [task].references', 'parnt') + ' (expected a ref field)',
   ]))
 
+  const businessCases = [
+    [rules => { rules.unique = ['nmae'] }, '.unique: unknown field "nmae"'],
+    [rules => { rules.exclusive = [['name', 'nott']] }, '.exclusive[0]: unknown field "nott"'],
+    [rules => { rules.states.done.required = ['nott'] }, '.states[done].required: unknown field "nott"'],
+    [rules => { rules.states.done.readOnly = ['nmae'] }, '.states[done].readOnly: unknown field "nmae"'],
+    [rules => { rules.lifecycle.field = 'stat' }, '.lifecycle.field: unknown field "stat"'],
+    [rules => { rules.lifecycle.initial = ['opened'] }, '.lifecycle.initial: unknown enum value "opened"'],
+    [rules => { rules.lifecycle.transitions.open = ['finished'] }, '.lifecycle.transitions[open]: unknown enum value "finished"'],
+    [rules => { rules.lifecycle.transitions.closed = ['done'] }, '.lifecycle.transitions[closed]: unknown enum value "closed"'],
+    [rules => { rules.states.finished = {} }, '.states[finished]: unknown enum value "finished"'],
+  ]
+  for (const [mutate, diagnostic] of businessCases) {
+    const config = structuredClone(source)
+    mutate(config.business.task)
+    assert.throws(() => validateSource(config), hasErrors(['business.json [task]' + diagnostic]))
+  }
+  const invalidRules = structuredClone(source)
+  const combinedCases = businessCases.filter(([, diagnostic]) => !diagnostic.startsWith('.lifecycle.field'))
+  for (const [mutate] of combinedCases) mutate(invalidRules.business.task)
+  await assert.rejects(start({ source: invalidRules }), error => {
+    assert.deepEqual(
+      error.errors.map(item => item.message).sort(),
+      combinedCases.map(([, diagnostic]) => 'business.json [task]' + diagnostic).sort(),
+    )
+    return true
+  })
+
+  const inheritedRules = structuredClone(source)
+  const taskKind = task(inheritedRules)
+  inheritedRules.kind.kinds.push({ id: 'taskbase', fields: taskKind.fields })
+  taskKind.extends = 'taskbase'
+  taskKind.fields = {}
+  assert.doesNotThrow(() => validateSource(inheritedRules))
+
   const described = structuredClone(source)
   described.kind.description = 'root'
   workSystem(described).description = 'subsystem'
