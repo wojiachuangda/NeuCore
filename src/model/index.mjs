@@ -162,6 +162,26 @@ export function buildSystemModel({ kind, mounts, business }, { messageType, crud
     const fields = (value, label) => {
       for (const field of array(value, label)) fieldExists(field, label)
     }
+    if (rules.compare !== undefined) {
+      const pathToRules = path + '.compare'
+      for (const [index, comparison] of array(rules.compare, pathToRules).entries()) {
+        const label = pathToRules + '[' + index + ']'
+        if (!Array.isArray(comparison) || comparison.length !== 3) {
+          reject(label + ': expected [left field, operator, right field]')
+          continue
+        }
+        const [left, operator, right] = comparison
+        const leftExists = fieldExists(left, label)
+        const rightExists = fieldExists(right, label)
+        if (!['<', '<=', '>', '>='].includes(operator)) reject(label + ': invalid comparison operator')
+        if (entityFields && leftExists && rightExists) {
+          const type = entityFields[left]?.type
+          if (!['number', 'date', 'datetime'].includes(type) || type !== entityFields[right]?.type) {
+            reject(label + ': comparison requires fields of the same number, date, or datetime type')
+          }
+        }
+      }
+    }
     const uniquePath = path + '.unique'
     if (rules.unique !== undefined) {
       for (const [index, rule] of array(rules.unique, uniquePath).entries()) {

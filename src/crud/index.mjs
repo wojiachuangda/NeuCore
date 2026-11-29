@@ -1,4 +1,6 @@
-import { newInstance } from '../type/index.mjs'
+import { isDeepStrictEqual } from 'node:util'
+import { compareDateTimes } from '../type/temporal.mjs'
+import { newInstance, visitFields } from '../type/index.mjs'
 import { RuntimeError } from '../message/error.mjs'
 import { crudMessages } from '../message/messages.mjs'
 
@@ -12,7 +14,58 @@ const missing = (entity, id) => new RuntimeError('NOT_FOUND', 'Unknown record: '
 const byId = records => new Map(records.map(record => [record.id, record]))
 const fieldsOf = ({ id, kind, createdAt, updatedAt, ...fields }) => fields
 
-function validate(types, business, record, previous, records) {
+const comparison = {
+  '<': difference => difference < 0,
+  '<=': difference => difference <= 0,
+  '>': difference => difference > 0,
+  '>=': difference => difference >= 0,
+}
+
+function normalizeCompareBlanks(values, rules) {
+  const normalized = { ...values }
+  for (const [left, , right] of rules?.compare ?? []) {
+    for (const field of [left, right]) {
+      if (normalized[field] === '') normalized[field] = null
+    }
+  }
+  return normalized
+}
+
+function walkFields(Type, record, previous, check) {
+  if (Type.visitFields) Type.visitFields(record, previous, check)
+  else visitFields(Type.fields, record, previous, check)
+}
+
+function validateAppendOnly(Type, entity, record, previous) {
+  walkFields(Type, record, previous, (definition, value, prior, field) => {
+    if (definition.type !== 'list' || !definition.appendOnly || !Array.isArray(prior)) return
+    if (value != null && !Array.isArray(value)) return
+    const next = value ?? []
+    const index = prior.findIndex((item, index) => index >= next.length || !isDeepStrictEqual(item, next[index]))
+    if (index !== -1) {
+      throw new RuntimeError('CONFLICT', 'Append-only list changed: ' + field,
+        { rule: 'appendOnly', entity, field, index })
+    }
+  })
+}
+
+function validateReferences(Type, entity, record, records, listReferences) {
+  const check = (definition, value, _prior, field) => {
+    if (definition.type !== 'ref' || value == null) return
+    const target = records.get(value)
+    const details = { rule: 'reference', entity, field, target: value, to: definition.to ?? null }
+    if (!target) throw invalid('Missing reference target: ' + field + ' → ' + value, details)
+    if (definition.to !== undefined && target.kind !== definition.to) {
+      throw invalid('Wrong reference kind: ' + field + ' requires ' + definition.to, details)
+    }
+  }
+  if (listReferences) walkFields(Type, record, undefined, check)
+  else {
+    for (const [field, definition] of Object.entries(Type.fields)) check(definition, record[field], undefined, field)
+  }
+}
+
+function validate(types, business, record, previous, records, { listReferences = true } = {}) {
   const entity = record.kind
   const rules = business[entity] ?? {}
   const { unique = [], states = {}, exclusive = [], lifecycle } = rules
@@ -52,15 +105,21 @@ function validate(types, business, record, previous, records) {
       throw invalid('Mutually exclusive fields: ' + pair.join(', '), { rule: 'exclusive', entity, fields: [...pair] })
     }
   }
-  for (const [field, definition] of Object.entries(types.get(record.kind).fields)) {
-    if (definition.type !== 'ref' || record[field] == null) continue
-    const target = records.get(record[field])
-    const details = { rule: 'reference', entity, field, target: record[field], to: definition.to ?? null }
-    if (!target) throw invalid('Missing reference target: ' + field + ' → ' + record[field], details)
-    if (definition.to !== undefined && target.kind !== definition.to) {
-      throw invalid('Wrong reference kind: ' + field + ' requires ' + definition.to, details)
+  const Type = types.get(entity)
+  const fieldTypes = Type.fields
+  for (const [left, operator, right] of rules.compare ?? []) {
+    const first = record[left]
+    const second = record[right]
+    if (!present(first) || !present(second)) continue
+    const difference = fieldTypes[left].type === 'datetime'
+      ? compareDateTimes(first, second)
+      : first < second ? -1 : first > second ? 1 : 0
+    if (!comparison[operator](difference)) {
+      throw invalid('Field comparison failed: ' + left + ' ' + operator + ' ' + right,
+        { rule: 'compare', entity, fields: [left, right], operator, values: [first, second] })
     }
   }
+  validateReferences(Type, entity, record, records, listReferences)
   const visited = new Set()
   for (let cursor = record; cursor;) {
     const parent = business[cursor.kind]?.parent
@@ -194,7 +253,7 @@ export function start({ bus, core, deps: { repository, types, business, ownerOf 
       repository.replace([...index.values()])
     }
     bus.subscribe(names.create, async message => {
-      const values = inputObject(message.payload, entity)
+      const values = normalizeCompareBlanks(inputObject(message.payload, entity), business[entity])
       const record = { ...validateInput(() => newInstance(Type, values)) }
       update(repository.list(), record)
       await notify(names.created, record, message)
@@ -212,7 +271,8 @@ export function start({ bus, core, deps: { repository, types, business, ownerOf 
       const records = repository.list()
       const previous = records.find(record => record.id === id && record.kind === entity)
       if (!previous) throw missing(entity, id)
-      const fields = { ...fieldsOf(previous), ...inputObject(changes, entity, 'changes') }
+      const fields = { ...fieldsOf(previous), ...normalizeCompareBlanks(inputObject(changes, entity, 'changes'), business[entity]) }
+      validateAppendOnly(Type, entity, fields, previous)
       validateInput(() => Type.validate(fields))
       const record = { ...previous, ...fields, updatedAt: new Date().toISOString() }
       update(records, record, previous)
@@ -229,7 +289,7 @@ export function start({ bus, core, deps: { repository, types, business, ownerOf 
       const after = byId(remaining)
       for (const item of updated) {
         validateInput(() => types.get(item.kind).validate(fieldsOf(item)))
-        validate(types, business, item, before.get(item.id), after)
+        validate(types, business, item, before.get(item.id), after, { listReferences: false })
       }
       const effects = [[names.deleted, { ...record, deletedIds: [...deleted] }]]
       const appendEffect = (item, action) => {

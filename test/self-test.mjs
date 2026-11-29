@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -393,6 +394,41 @@ try {
 
   const directory = join(scratch, 'archive')
   const httpSource = structuredClone(source)
+  const taskFields = task(httpSource).fields
+  Object.assign(taskFields, {
+    title: { type: 'string', minLength: 1, maxLength: 255 },
+    badge: { type: 'string', maxLength: 1 },
+    suffix: { type: 'string', pattern: '^\\.[a-z0-9]+$' },
+    order: { type: 'number', integer: true },
+    maxRounds: { type: 'number', integer: true, min: 1, max: 10 },
+    startDate: { type: 'date' }, dueDate: { type: 'date' },
+    openedAt: { type: 'datetime' }, closedAt: { type: 'datetime' },
+    low: { type: 'number' }, high: { type: 'number' },
+    materials: { type: 'list', items: { type: 'string', minLength: 1 }, minItems: 1, maxItems: 2 },
+    revisions: { type: 'list', items: { type: 'value', kind: 'revision' }, minItems: 2, appendOnly: true },
+    deliveredFiles: { type: 'list', items: { type: 'ref', to: 'task' } },
+  })
+  httpSource.kind.values.quality = { fields: { score: { type: 'number', max: 10 } } }
+  httpSource.kind.values.revision = { fields: {
+    size: { type: 'number', required: true, min: 0 },
+    at: { type: 'datetime' },
+    date: { type: 'date' },
+    quality: { type: 'value', kind: 'quality' },
+  } }
+  httpSource.business.task.compare = [
+    ['startDate', '<=', 'dueDate'], ['openedAt', '<', 'closedAt'], ['high', '>=', 'low'], ['low', '<', 'high'],
+  ]
+  const badConstraints = structuredClone(httpSource)
+  task(badConstraints).fields.suffix.pattern = '('
+  task(badConstraints).fields.materials.items.minLenght = 2
+  badConstraints.business.task.compare.push(['name', '<', 'note'], ['startDate', '<', 'closedAt'])
+  assert.throws(() => validateSource(badConstraints), error => {
+    assert.equal(error.errors.length, 4)
+    assert.ok(error.errors.some(item => /Invalid pattern: task.suffix/.test(item.message)))
+    assert.ok(error.errors.some(item => /materials.*items: unknown key "minLenght"/.test(item.message)))
+    assert.equal(error.errors.filter(item => /comparison requires fields of the same/.test(item.message)).length, 2)
+    return true
+  })
   task(httpSource).fields.tenantId = { type: 'string' }
   task(httpSource).fields.folderId = { type: 'string' }
   task(httpSource).fields.guard = { type: 'ref', to: 'task' }
@@ -680,6 +716,69 @@ try {
     })
     assert.equal(busError?.code, 'CONFLICT')
     assert.deepEqual(busError?.details, duplicate.details)
+
+    const createFields = (fields, status = 200) => http('POST', { name: 'new rules ' + randomUUID(), ...fields }, status)
+    const invalidFields = async (fields, field, extra) => {
+      const { details } = await createFields(fields, 400)
+      assert.deepEqual(details, { entity: 'task', field, ...extra })
+    }
+    const invalidValue = (fields, field, expected, extra = {}) =>
+      invalidFields(fields, field, { rule: 'invalidValue', expected, ...extra })
+    await createFields({ title: '中'.repeat(255), order: 3, maxRounds: 10, suffix: '.md' })
+    await createFields({ badge: '👨‍👩‍👧‍👦' })
+    await invalidValue({ badge: '👨‍👩‍👧‍👦中' }, 'badge', 'string', { actual: 2, maxLength: 1 })
+    await invalidValue({ title: '中'.repeat(256) }, 'title', 'string', { actual: 256, maxLength: 255 })
+    await invalidValue({ title: '' }, 'title', 'string', { minLength: 1, actual: 0 })
+    await invalidValue({ suffix: 'md' }, 'suffix', 'string', { pattern: taskFields.suffix.pattern })
+    await invalidValue({ order: 1.5 }, 'order', 'number', { integer: true })
+    await invalidValue({ maxRounds: 0 }, 'maxRounds', 'number', { min: 1, actual: 0 })
+    await invalidValue({ maxRounds: 11 }, 'maxRounds', 'number', { max: 10, actual: 11 })
+    for (const startDate of ['明天', '2026-02-30', '2026/11/29']) {
+      await invalidValue({ startDate }, 'startDate', 'date')
+    }
+    for (const openedAt of ['2026-11-29', '2026-11-29T10:00:00', '2026-02-30T10:00:00Z']) {
+      await invalidValue({ openedAt }, 'openedAt', 'datetime')
+    }
+    const dated = await createFields({ startDate: '2026-11-01', openedAt: '2026-11-29T10:00:00Z' })
+    assert.equal((await createFields({ startDate: '', dueDate: '2026-11-29' })).startDate, null)
+    const reversed = { startDate: '2026-12-31', dueDate: '2026-01-01' }
+    assert.deepEqual((await createFields(reversed, 400)).details, {
+      rule: 'compare', entity: 'task', fields: ['startDate', 'dueDate'], operator: '<=', values: Object.values(reversed),
+    })
+    const patchDated = (changes, status) => http('PATCH', { id: dated.id, changes }, status)
+    assert.equal((await patchDated({ dueDate: '2026-10-01' }, 400)).details.rule, 'compare')
+    await patchDated({ dueDate: '2026-12-01', closedAt: '2026-11-29T18:00:00.0001+08:00' })
+    assert.equal((await patchDated({ closedAt: '2026-11-29T18:00:00+08:00' }, 400)).details.rule, 'compare')
+    await createFields({ low: 1, high: 2 })
+    assert.equal((await createFields({ low: 2, high: 1 }, 400)).details.rule, 'compare')
+    await invalidValue({ materials: ['a', ''] }, 'materials.1', 'string', { minLength: 1, actual: 0 })
+    await invalidValue({ materials: [] }, 'materials', 'list', { minItems: 1, actual: 0 })
+    await invalidValue({ materials: ['a', 'b', 'c'] }, 'materials', 'list', { maxItems: 2, actual: 3 })
+    const revisions = [{ size: 1, date: '2024-02-29' }, { size: 2, at: '2026-11-29T10:00:00+08:00' }]
+    await invalidFields({ revisions: [...revisions, {}] }, 'revisions.2.size', { rule: 'required' })
+    await invalidValue({ revisions: [...revisions, { size: 3, quality: { score: 11 } }] },
+      'revisions.2.quality.score', 'number', { max: 10, actual: 11 })
+    await invalidValue({ revisions: [...revisions, { size: 3, date: '2025-02-29' }] }, 'revisions.2.date', 'date')
+    await invalidFields({ deliveredFiles: ['missing-file'] }, 'deliveredFiles.0',
+      { rule: 'reference', target: 'missing-file', to: 'task' })
+    const attachment = await createFields({})
+    const history = await createFields({ revisions, deliveredFiles: [attachment.id] })
+    await http('DELETE', { id: attachment.id })
+    const updateHistory = (items, status) => http('PATCH', { id: history.id, changes: { revisions: items } }, status)
+    const appendError = index => ({ rule: 'appendOnly', entity: 'task', field: 'revisions', index })
+    assert.deepEqual((await updateHistory([{ size: 9 }, revisions[1]], 409)).details, appendError(0))
+    assert.deepEqual((await updateHistory([revisions[0]], 409)).details, appendError(1))
+    // Use a second history entry with no deleted list references for the concurrent updates.
+    const concurrent = await createFields({ revisions })
+    const [earlier, later] = await Promise.all([3, 4].map(size => fetch(url, {
+      method: 'PATCH', body: JSON.stringify({ id: concurrent.id, changes: { revisions: [...revisions, { size }] } }),
+    })))
+    assert.deepEqual([earlier.status, later.status].sort(), [200, 409])
+    const loser = earlier.status === 409 ? earlier : later
+    assert.deepEqual((await loser.json()).details, appendError(2))
+    const saved = (await http('GET')).find(record => record.id === concurrent.id)
+    assert.deepEqual(saved.revisions.slice(0, 2), revisions)
+    assert.equal(saved.revisions.length, 3)
 
     const restoredStream = await fetch(new URL('/events', url), { signal: AbortSignal.timeout(5000) })
     eventReader = restoredStream.body.getReader()

@@ -3,11 +3,12 @@ const descriptions = (...keys) => [...keys, 'description']
 const schema = {
   root: descriptions('id', 'kinds', 'values', 'subsystems', 'eventVerbs'),
   kind: descriptions('id', 'extends', 'fields'),
-  field: descriptions('type', 'required', 'default', 'values', 'kind', 'to'),
+  field: descriptions('type', 'required', 'default', 'values', 'kind', 'to',
+    'minLength', 'maxLength', 'pattern', 'min', 'max', 'integer', 'items', 'minItems', 'maxItems', 'appendOnly'),
   value: ['fields'],
   subsystem: descriptions('id', 'layer', 'modules'),
   module: descriptions('id', 'kind', 'entities', 'crud', 'crudSends', 'handles', 'publishes', 'subscribes', 'sends'),
-  business: ['unique', 'states', 'exclusive', 'parent', 'lifecycle', 'references'],
+  business: ['compare', 'unique', 'states', 'exclusive', 'parent', 'lifecycle', 'references'],
   state: ['required', 'readOnly'],
   lifecycle: ['field', 'initial', 'transitions'],
   mount: descriptions('slot', 'module', 'plug', 'file', 'deps'),
@@ -38,8 +39,12 @@ export function validateSourceKeys({ kind, business, mounts }, reject) {
     return valid
   }
 
+  const checkField = (field, path) => {
+    check(field, path, 'field')
+    if (isObject(field?.items)) checkField(field.items, path + '.items')
+  }
   const fields = (value, path) => {
-    for (const [name, field] of entries(value)) check(field, path + '[' + name + ']', 'field')
+    for (const [name, field] of entries(value)) checkField(field, path + '[' + name + ']')
   }
   const invalidKinds = new Set()
   const invalidMounts = new Set()

@@ -23,7 +23,7 @@ NeuCore 是以真源限制消息权限的 Node.js ESM 类库骨架。项目只�
 
 ## 值类型、卸载与时钟
 
-- **值类型（零件）**在 `kind.json` 的 `values` 中按名称声明字段，实体字段以 `{ "type": "value", "kind": "estimate" }` 引用。零件随实体存储，没有独立编号或时间。校验会递归检查必填项、字段类型和未知字段。零件可嵌套其他零件，禁止循环定义和嵌套的实体引用。默认值设在包含零件的实体字段上，更新时提供整个零件。库调用使用 `defineKinds(kinds, registry, values)`。
+- **值类型（零件）**在 `kind.json` 的 `values` 中按名称声明字段，实体字段以 `{ "type": "value", "kind": "estimate" }` 引用。零件随实体存储，没有独立编号或时间。校验会递归检查必填项、字段类型和未知字段。零件可嵌套其他零件，禁止循环定义和直接嵌入实体引用，列表项可声明引用。默认值设在包含零件的实体字段上，更新时提供整个零件。库调用使用 `defineKinds(kinds, registry, values)`。
 - **卸载插头**使用 `await runtime.socket.unmount(slot, module)`，例如 `unmount('work', 'clock')`。插座撤销订阅和受限总线权限，随后调用可选的清理函数。插头可从 `start(ctx)` 返回该函数。已进入处理函数的工作由插头自行结束。考勤牌通过 `runtime.attendance` 读取当前状态。
 - **重新插上**使用 `await runtime.socket.remount(slot, module)`。只接受 `stopped` 或 `failed`，对 `running`、`starting`、`stopping` 直接报错。它复用初次装配的模型和清单条目，重新加载插头入口文件、解析依赖并执行 `start(ctx)`。入口文件的静态依赖仍受 Node.js ESM 缓存管理。考勤牌保留拒绝记录，并在 `attempts` 累计装配次数。旧总线持续拒绝动作。网页插头脱离时，其路由返回 503，重新插上后恢复。初次装配失败也可恢复，已断开的事件流客户端需重新连接。
 - **时钟**使用 `base:clock` 插头。模块在 `publishes` 声明事件，每条 `deps.schedules` 计划指定 `name`、可选 `payload`，以及绝对时间 `at` 或相对延时 `afterMs`。可用正整数 `everyMs` 设置重复间隔，正整数 `times` 限制本次装配最多发几次。没有 `everyMs` 时最多发一次。重复发送按计划时间推进，错过的周期合并为一次，每次使用新信封。卸载取消计划，重插后相对延时和次数从头算。已过期的绝对单次计划跳过，已过期的绝对重复计划从下一个整周期开始。
@@ -63,7 +63,9 @@ NeuCore 是以真源限制消息权限的 Node.js ESM 类库骨架。项目只�
 | `exclusive` | `entity`、`fields` |
 | `reference` | `entity`、`field`、`target`、`to`（未限制目标类别时为 `null`） |
 | `parentCycle` | `entity`、`field`、`id`（再次遇到的记录编号） |
-| `invalidValue` | `entity`、`field`、`expected`，枚举字段另有 `values` |
+| `invalidValue` | `entity`、`field`、`expected`，枚举字段另有 `values`，违反边界或格式时另有对应的约束键和适用的 `actual` |
+| `compare` | `entity`、`fields`、`operator`、`values` |
+| `appendOnly` | `entity`、`field`、`index` |
 | `unknownField` | `entity`、`field` |
 | `notFound` | `entity`、`id` |
 | `forbidden` | `action`、`name`、`sender` |
@@ -73,6 +75,15 @@ NeuCore 是以真源限制消息权限的 Node.js ESM 类库骨架。项目只�
 考勤使用只读消息 `runtime.socket.query`。在调用模块的 `sends` 中声明该消息，再通过受限总线查询。网页模块可在 `deps.routes` 加入 `{ "method": "GET", "path": "/attendance", "name": "runtime.socket.query" }`。运行时负责处理，模块无需登记 `handles`。
 
 查询返回数组，每项有 `slot`、`module`、`plug`、`state`、`attempts`、`rejectionCount`、`lastMountedAt`。`lastMountedAt` 是最近一次成功装配的 ISO 时间，从未成功时为 `null`。考勤项有错误原因时包含 `error`。可用 `{ slot, module }` 或 `?slot=work&module=tasks` 筛选，结果仍为数组。参数 `deps` 和单次拒绝记录不进入查询答复。
+
+## 栏位约束、日期和列表
+
+- `string` 支持 `minLength`、`maxLength` 和 `pattern`。长度按 Unicode 字素计数，一个中文字符或一个组合表情都算一个。正则按 Unicode 模式编译，写错时真源检查会指出栏位。
+- `number` 支持包含端点的 `min`、`max` 和 `integer: true`。
+- `date` 接收真实的 `YYYY-MM-DD` 日期。`datetime` 接收以 `T` 连接日期和时间且带 `Z` 或 `±HH:MM` 时区的 ISO 值。两者都按字符串保存。
+- `business.json` 用 `"compare": [["startDate", "<=", "dueDate"]]` 比较两个同类型的 `number`、`date` 或 `datetime` 栏位，支持 `<`、`<=`、`>`、`>=`。比较按完整的新建或更新结果执行，时间按实际时刻比较。任一栏未填或为 `null` 时跳过，CRUD 会把参与比较栏位的空字符串视为 `null`。
+- `list` 支持 `minItems`、`maxItems` 和递归的 `items`。例如 `{ "type": "list", "items": { "type": "string", "minLength": 1 } }`。错误路径按零起始下标定位，例如 `revisions.2.size`。列表引用在保存时校验编号与目标种类，不参与删除连带规则。
+- `appendOnly: true` 要求更新后原有列表项的内容与位置都保持一致，允许在末尾添加。创建记录时可直接填入初始列表。改动或删除已有项返回 `409 CONFLICT`，标出第一个变化的下标。
 
 ## 真源键名单
 
@@ -85,14 +96,15 @@ NeuCore 是以真源限制消息权限的 Node.js ESM 类库骨架。项目只�
 | `kind.json` 根 | `id`、`kinds`、`values`、`subsystems`、`eventVerbs`、`description` |
 | `kinds[]` 类别 | `id`、`extends`、`fields`、`description` |
 | 类别或值类型的 `fields` | 字典，键为栏位名 |
-| 栏位定义 | `type`、`required`、`default`、`values`、`kind`、`to`、`description` |
+| 栏位定义 | `type`、`required`、`default`、`values`、`kind`、`to`、`description`、`minLength`、`maxLength`、`pattern`、`min`、`max`、`integer`、`items`、`minItems`、`maxItems`、`appendOnly` |
+| 列表的 `items` | 递归采用栏位定义的键，`default` 设在外层栏位 |
 | `values` | 字典，键为值类型名 |
 | 值类型定义 | `fields` |
 | `subsystems[]` 子系统 | `id`、`layer`、`modules`、`description` |
 | `modules[]` 模块 | `id`、`kind`、`entities`、`crud`、`crudSends`、`handles`、`publishes`、`subscribes`、`sends`、`description` |
 | `crudSends` | 字典，键为已登记所有权的实体类型名 |
 | `business.json` 根 | 字典，键为已登记所有权的实体类型名 |
-| 实体业务规则 | `unique`、`states`、`exclusive`、`parent`、`lifecycle`、`references` |
+| 实体业务规则 | `compare`、`unique`、`states`、`exclusive`、`parent`、`lifecycle`、`references` |
 | `states` | 字典，键为状态名 |
 | 单个状态规则 | `required`、`readOnly` |
 | `lifecycle` | `field`、`initial`、`transitions` |
